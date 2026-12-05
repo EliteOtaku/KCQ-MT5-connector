@@ -46,13 +46,15 @@ def _flat_h1(start: datetime, close: float, hours: int = 24) -> list[Bar]:
         for i in range(hours)
     ]
 def test_probe_reports_online_with_alignment(client: TestClient):
-    resp = client.get("/api/v1/market-data/sources/mt5/probe")
+    resp = client.get("/api/v2/market-data/sources/mt5/probe")
 
     assert resp.status_code == 200
     body = resp.json()
+    assert body["data"]["protocolVersion"] == "2"
     assert body["data"]["status"] == "online"
     assert body["data"]["alignment"]["enabled"] is True  # 默认对齐开启（UTC）
-    assert body["data"]["alignment"]["anchor"] == "UTC"
+    assert body["data"]["alignment"]["anchor"] == "utc"
+    assert [model["id"] for model in body["data"]["marketModels"]] == ["MT5-FX", "MT5-CRYPTO"]
     assert body["data"]["capabilities"]["bars"]["periods"][0] == "1"
     assert body["data"]["capabilities"]["liveBars"] is True
     assert "requestId" in body
@@ -62,7 +64,7 @@ def test_probe_offline_when_terminal_unavailable(fake_gateway: FakeGateway):
     fake_gateway.connected = False
     app = create_app(settings=Settings(), gateway=fake_gateway)
     with TestClient(app) as offline_client:
-        resp = offline_client.get("/api/v1/market-data/sources/mt5/probe")
+        resp = offline_client.get("/api/v2/market-data/sources/mt5/probe")
 
     assert resp.status_code == 200
     body = resp.json()
@@ -72,7 +74,7 @@ def test_probe_offline_when_terminal_unavailable(fake_gateway: FakeGateway):
 
 def test_search_returns_instrument_descriptors(client: TestClient):
     resp = client.post(
-        "/api/v1/market-data/instruments/search",
+        "/api/v2/market-data/instruments/search",
         json={"sourceId": "mt5", "keyword": "gold", "limit": 10},
     )
 
@@ -82,7 +84,7 @@ def test_search_returns_instrument_descriptors(client: TestClient):
     item = items[0]
     assert item["symbol"] == "XAUUSD"
     assert item["sourceId"] == "mt5"
-    assert item["sessionId"] == "MT5-FX"
+    assert item["marketModelId"] == "MT5-FX"
     assert item["instrumentType"] == "forex"
     assert item["providerRef"] == {"symbol": "XAUUSD"}
     assert "240" in item["capabilities"]["bars"]["periods"]
@@ -90,7 +92,7 @@ def test_search_returns_instrument_descriptors(client: TestClient):
 
 def test_search_rejects_unknown_instrument_type(client: TestClient):
     resp = client.post(
-        "/api/v1/market-data/instruments/search",
+        "/api/v2/market-data/instruments/search",
         json={"sourceId": "mt5", "keyword": "x", "limit": 5, "instrumentTypes": ["commodity"]},
     )
 
@@ -106,13 +108,13 @@ def test_bars_native_period_applies_measured_offset(fake_gateway: FakeGateway):
     app = create_app(settings=Settings(), gateway=fake_gateway)
     with TestClient(app) as offset_client:
         resp = offset_client.post(
-            "/api/v1/market-data/bars",
+            "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
                 "instrument": {"id": "mt5:EURUSD", "symbol": "EURUSD", "exchange": "MT5"},
                 "period": "60",
                 "adjustment": "none",
-                "barAggregation": "original",
+                "aggregation": "original",
                 "limit": 10,
             },
         )
@@ -132,13 +134,13 @@ def test_bars_daily_aligned_resamples_on_utc_boundary(fake_gateway: FakeGateway)
     app = create_app(settings=Settings(), gateway=fake_gateway)
     with TestClient(app) as daily_client:
         resp = daily_client.post(
-            "/api/v1/market-data/bars",
+            "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
                 "instrument": {"id": "mt5:XAUUSD", "symbol": "XAUUSD", "exchange": "MT5"},
                 "period": "D",
                 "adjustment": "none",
-                "barAggregation": "aligned",
+                "aggregation": "utc",
                 "limit": 10,
             },
         )
@@ -152,7 +154,7 @@ def test_bars_daily_aligned_resamples_on_utc_boundary(fake_gateway: FakeGateway)
 
 
 def test_bars_europe_traditional_daily_uses_ny_close_day(client, fake_gateway: FakeGateway):
-    """europe-traditional 日线：非加密品种按纽约 17:00 日界自 H1 聚合。
+    """ny-close 日线：非加密品种按纽约 17:00 日界自 H1 聚合。
 
     周开盘（周日 22:00 UTC = 周日 17:00 EST）落在日界上，这 2 小时属于当天完整的交易日，
     因此不再出现「周日短棒」自成一根日线。
@@ -161,20 +163,20 @@ def test_bars_europe_traditional_daily_uses_ny_close_day(client, fake_gateway: F
     fake_gateway.rates[("XAUUSD", "60")] = _h1(start, 6)
 
     resp = client.post(
-        "/api/v1/market-data/bars",
+        "/api/v2/market-data/bars",
         json={
             "sourceId": "mt5",
             "instrument": {"id": "mt5:XAUUSD", "symbol": "XAUUSD", "exchange": "MT5"},
             "period": "D",
             "adjustment": "none",
-            "barAggregation": "europe-traditional",
+            "aggregation": "ny-close",
             "limit": 10,
         },
     )
 
     assert resp.status_code == 200
     body = resp.json()["data"]
-    assert body["barAggregation"] == "europe-traditional"
+    assert body["aggregation"] == "ny-close"
     assert len(body["items"]) == 1
     day = body["items"][0]
     assert day["timestamp"] == _ms(start)
@@ -185,8 +187,8 @@ def test_bars_europe_traditional_daily_uses_ny_close_day(client, fake_gateway: F
     assert day["volume"] == 600.0
 
 
-def test_bars_europe_traditional_keeps_native_daily_for_crypto(client, fake_gateway: FakeGateway):
-    """加密 24/7 的周日是完整交易日：日线原生透传，不套 NY-close 日界。"""
+def test_bars_ny_close_rejects_crypto(client, fake_gateway: FakeGateway):
+    """加密 24/7 是独立市场模型；ny-close 不在其支持列表，必须显式拒绝而不是静默透传。"""
     sunday = datetime(2026, 3, 8, 0, 0, tzinfo=UTC)
     monday = datetime(2026, 3, 9, 0, 0, tzinfo=UTC)
     fake_gateway.rates[("BTCUSD", "D")] = [
@@ -195,45 +197,43 @@ def test_bars_europe_traditional_keeps_native_daily_for_crypto(client, fake_gate
     ]
 
     resp = client.post(
-        "/api/v1/market-data/bars",
+        "/api/v2/market-data/bars",
         json={
             "sourceId": "mt5",
             "instrument": {"id": "mt5:BTCUSD", "symbol": "BTCUSD", "exchange": "MT5"},
             "period": "D",
             "adjustment": "none",
-            "barAggregation": "europe-traditional",
+            "aggregation": "ny-close",
             "limit": 10,
         },
     )
 
-    assert resp.status_code == 200
-    items = resp.json()["data"]["items"]
-    assert [item["timestamp"] for item in items] == [_ms(sunday), _ms(monday)]
-    assert items[0]["volume"] == 260.0
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "UNSUPPORTED_CAPABILITY"
 
 
 def test_probe_capabilities_report_bar_aggregations(client: TestClient):
-    resp = client.get("/api/v1/market-data/sources/mt5/probe")
+    resp = client.get("/api/v2/market-data/sources/mt5/probe")
 
-    aggregations = resp.json()["data"]["capabilities"]["bars"]["barAggregations"]
-    assert aggregations == ["original", "aligned", "europe-traditional"]
+    aggregations = resp.json()["data"]["capabilities"]["aggregations"]
+    assert aggregations == ["original", "utc", "ny-close"]
 
 
 def test_bars_rejects_aligned_when_alignment_disabled(fake_gateway: FakeGateway):
     app = create_app(settings=Settings(align_mode="off"), gateway=fake_gateway)
     with TestClient(app) as off_client:
         resp = off_client.post(
-            "/api/v1/market-data/bars",
+            "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
                 "instrument": {"id": "mt5:XAUUSD", "symbol": "XAUUSD", "exchange": "MT5"},
                 "period": "D",
                 "adjustment": "none",
-                "barAggregation": "aligned",
+                "aggregation": "utc",
                 "limit": 10,
             },
         )
-        probe = off_client.get("/api/v1/market-data/sources/mt5/probe")
+        probe = off_client.get("/api/v2/market-data/sources/mt5/probe")
 
     assert resp.status_code == 400
     assert resp.json()["error"]["code"] == "UNSUPPORTED_CAPABILITY"
@@ -245,17 +245,17 @@ def test_bars_rejects_unsupported_period_and_adjustment(client: TestClient):
         "sourceId": "mt5",
         "instrument": {"id": "mt5:XAUUSD", "symbol": "XAUUSD", "exchange": "MT5"},
         "adjustment": "none",
-        "barAggregation": "original",
+        "aggregation": "original",
         "limit": 10,
     }
     resp_period = client.post(
-        "/api/v1/market-data/bars", json={**base, "period": "quarterly"}
+        "/api/v2/market-data/bars", json={**base, "period": "quarterly"}
     )
     assert resp_period.status_code == 400
     assert resp_period.json()["error"]["code"] == "UNSUPPORTED_CAPABILITY"
 
     resp_adj = client.post(
-        "/api/v1/market-data/bars", json={**base, "period": "D", "adjustment": "qfq"}
+        "/api/v2/market-data/bars", json={**base, "period": "D", "adjustment": "qfq"}
     )
     assert resp_adj.status_code == 400
     assert resp_adj.json()["error"]["code"] == "UNSUPPORTED_CAPABILITY"
@@ -267,13 +267,13 @@ def test_bars_before_timestamp_pagination(fake_gateway: FakeGateway):
     app = create_app(settings=Settings(align_mode="off"), gateway=fake_gateway)
     with TestClient(app) as page_client:
         resp = page_client.post(
-            "/api/v1/market-data/bars",
+            "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
                 "instrument": {"id": "mt5:EURUSD", "symbol": "EURUSD", "exchange": "MT5"},
                 "period": "60",
                 "adjustment": "none",
-                "barAggregation": "original",
+                "aggregation": "original",
                 "limit": 2,
                 "beforeTimestamp": _ms(datetime(2026, 8, 11, 6, 0, tzinfo=UTC)),
             },
@@ -327,9 +327,9 @@ async def _first_sse_chunk(app, symbol: str = "XAUUSD"):
         "http_version": "1.1",
         "method": "GET",
         "scheme": "http",
-        "path": "/api/v1/market-data/sources/mt5/stream",
-        "raw_path": b"/api/v1/market-data/sources/mt5/stream",
-        "query_string": f"instruments=mt5:{symbol}&period=60&barAggregation=original".encode(),
+        "path": "/api/v2/market-data/sources/mt5/stream",
+        "raw_path": b"/api/v2/market-data/sources/mt5/stream",
+        "query_string": f"instruments=mt5:{symbol}&period=60&aggregation=original".encode(),
         "root_path": "",
         "server": ("test", 80),
         "client": ("test", 1234),
@@ -375,8 +375,8 @@ async def _first_sse_chunk(app, symbol: str = "XAUUSD"):
 
 def test_stream_rejects_unsupported_period(client: TestClient):
     resp = client.get(
-        "/api/v1/market-data/sources/mt5/stream",
-        params={"instruments": "mt5:XAUUSD", "period": "yearly", "barAggregation": "original"},
+        "/api/v2/market-data/sources/mt5/stream",
+        params={"instruments": "mt5:XAUUSD", "period": "yearly", "aggregation": "original"},
     )
     assert resp.status_code == 400
     assert resp.json()["error"]["code"] == "UNSUPPORTED_CAPABILITY"
@@ -407,13 +407,13 @@ def test_bars_weekend_gaps_do_not_trigger_exhausted(fake_gateway: FakeGateway):
     app = create_app(settings=Settings(align_mode="off"), gateway=fake_gateway)
     with TestClient(app) as page_client:
         resp = page_client.post(
-            "/api/v1/market-data/bars",
+            "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
                 "instrument": {"id": "mt5:EURUSD", "symbol": "EURUSD", "exchange": "MT5"},
                 "period": "60",
                 "adjustment": "none",
-                "barAggregation": "original",
+                "aggregation": "original",
                 "limit": 1000,
                 "beforeTimestamp": _ms(datetime(2026, 8, 12, 6, 0, tzinfo=UTC)),
             },
@@ -446,13 +446,13 @@ def test_bars_low_period_window_probe(fake_gateway: FakeGateway):
     app = create_app(settings=Settings(align_mode="off"), gateway=fake_gateway)
     with TestClient(app) as page_client:
         resp = page_client.post(
-            "/api/v1/market-data/bars",
+            "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
                 "instrument": {"id": "mt5:EURUSD", "symbol": "EURUSD", "exchange": "MT5"},
                 "period": "1",
                 "adjustment": "none",
-                "barAggregation": "original",
+                "aggregation": "original",
                 "limit": 1000,
                 "beforeTimestamp": _ms(datetime(2026, 8, 3, 2, 0, tzinfo=UTC)),
             },
@@ -474,13 +474,13 @@ def test_bars_sparse_history_still_exhausted(fake_gateway: FakeGateway):
     app = create_app(settings=Settings(align_mode="off"), gateway=fake_gateway)
     with TestClient(app) as page_client:
         resp = page_client.post(
-            "/api/v1/market-data/bars",
+            "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
                 "instrument": {"id": "mt5:EURUSD", "symbol": "EURUSD", "exchange": "MT5"},
                 "period": "60",
                 "adjustment": "none",
-                "barAggregation": "original",
+                "aggregation": "original",
                 "limit": 1000,
                 "beforeTimestamp": _ms(datetime(2026, 8, 12, 6, 0, tzinfo=UTC)),
             },
@@ -507,13 +507,13 @@ def test_bars_cursor_on_weekend_still_available(fake_gateway: FakeGateway):
     app = create_app(settings=Settings(align_mode="off"), gateway=fake_gateway)
     with TestClient(app) as page_client:
         resp = page_client.post(
-            "/api/v1/market-data/bars",
+            "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
                 "instrument": {"id": "mt5:EURUSD", "symbol": "EURUSD", "exchange": "MT5"},
                 "period": "60",
                 "adjustment": "none",
-                "barAggregation": "original",
+                "aggregation": "original",
                 "limit": 1000,
                 "beforeTimestamp": _ms(before),
             },
@@ -539,13 +539,13 @@ def test_bars_long_closure_falls_back_to_14_day_probe(fake_gateway: FakeGateway)
     app = create_app(settings=Settings(align_mode="off"), gateway=fake_gateway)
     with TestClient(app) as page_client:
         resp = page_client.post(
-            "/api/v1/market-data/bars",
+            "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
                 "instrument": {"id": "mt5:EURUSD", "symbol": "EURUSD", "exchange": "MT5"},
                 "period": "60",
                 "adjustment": "none",
-                "barAggregation": "original",
+                "aggregation": "original",
                 "limit": 1000,
                 "beforeTimestamp": _ms(before),
             },
@@ -568,13 +568,13 @@ def test_bars_both_probe_windows_empty_still_exhausted(fake_gateway: FakeGateway
     app = create_app(settings=Settings(align_mode="off"), gateway=fake_gateway)
     with TestClient(app) as page_client:
         resp = page_client.post(
-            "/api/v1/market-data/bars",
+            "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
                 "instrument": {"id": "mt5:EURUSD", "symbol": "EURUSD", "exchange": "MT5"},
                 "period": "60",
                 "adjustment": "none",
-                "barAggregation": "original",
+                "aggregation": "original",
                 "limit": 1000,
                 "beforeTimestamp": _ms(before),
             },
@@ -587,7 +587,7 @@ def test_bars_both_probe_windows_empty_still_exhausted(fake_gateway: FakeGateway
 
 
 def test_bars_default_aggregation_follows_brand(fake_gateway: FakeGateway):
-    """缺省 barAggregation 按品牌解析：Exness 默认修正口径，非 Exness 默认原生；显式传值覆盖默认。"""
+    """缺省 aggregation 按品牌解析：Exness 默认修正口径，非 Exness 默认原生；显式传值覆盖默认。"""
     sunday = datetime(2026, 3, 8, 0, 0, tzinfo=UTC)
     monday = datetime(2026, 3, 9, 0, 0, tzinfo=UTC)
     fake_gateway.rates[("XAUUSD", "D")] = [
@@ -609,10 +609,10 @@ def test_bars_default_aggregation_follows_brand(fake_gateway: FakeGateway):
         payload.update(extra)
         return payload
 
-    # Exness 品牌：缺省 → europe-traditional，周日短棒并入周一
+    # Exness 品牌：缺省 → ny-close，周日短棒并入周一
     with TestClient(create_app(settings=Settings(), gateway=fake_gateway)) as c:
-        resp = c.post("/api/v1/market-data/bars", json=_request())
-    assert resp.json()["data"]["barAggregation"] == "europe-traditional"
+        resp = c.post("/api/v2/market-data/bars", json=_request())
+    assert resp.json()["data"]["aggregation"] == "ny-close"
     assert len(resp.json()["data"]["items"]) == 1
     # 周开盘那一根日线：时间戳 = 交易日界（周日 17:00 EST = 22:00 UTC），OHLC 来自 H1
     assert resp.json()["data"]["items"][0]["timestamp"] == _ms(day_start)
@@ -621,16 +621,16 @@ def test_bars_default_aggregation_follows_brand(fake_gateway: FakeGateway):
     # 非 Exness 品牌：缺省 → original，周日 bar 保留
     fake_gateway.is_exness = False
     with TestClient(create_app(settings=Settings(), gateway=fake_gateway)) as c:
-        resp = c.post("/api/v1/market-data/bars", json=_request())
+        resp = c.post("/api/v2/market-data/bars", json=_request())
     body = resp.json()["data"]
-    assert body["barAggregation"] == "original"
+    assert body["aggregation"] == "original"
     assert len(body["items"]) == 2
 
     # 显式传值覆盖品牌默认：Exness 下显式 original 拿原生序列
     fake_gateway.is_exness = True
     with TestClient(create_app(settings=Settings(), gateway=fake_gateway)) as c:
-        resp = c.post("/api/v1/market-data/bars", json=_request(barAggregation="original"))
-    assert resp.json()["data"]["barAggregation"] == "original"
+        resp = c.post("/api/v2/market-data/bars", json=_request(aggregation="original"))
+    assert resp.json()["data"]["aggregation"] == "original"
     assert len(resp.json()["data"]["items"]) == 2
 
 
@@ -638,17 +638,17 @@ def test_bars_rejects_aligned_when_alignment_disabled(fake_gateway: FakeGateway)
     app = create_app(settings=Settings(align_mode="off"), gateway=fake_gateway)
     with TestClient(app) as off_client:
         resp = off_client.post(
-            "/api/v1/market-data/bars",
+            "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
                 "instrument": {"id": "mt5:XAUUSD", "symbol": "XAUUSD", "exchange": "MT5"},
                 "period": "D",
                 "adjustment": "none",
-                "barAggregation": "aligned",
+                "aggregation": "utc",
                 "limit": 10,
             },
         )
-        probe = off_client.get("/api/v1/market-data/sources/mt5/probe")
+        probe = off_client.get("/api/v2/market-data/sources/mt5/probe")
 
     assert resp.status_code == 400
     assert resp.json()["error"]["code"] == "UNSUPPORTED_CAPABILITY"
@@ -660,17 +660,17 @@ def test_bars_rejects_unsupported_period_and_adjustment(client: TestClient):
         "sourceId": "mt5",
         "instrument": {"id": "mt5:XAUUSD", "symbol": "XAUUSD", "exchange": "MT5"},
         "adjustment": "none",
-        "barAggregation": "original",
+        "aggregation": "original",
         "limit": 10,
     }
     resp_period = client.post(
-        "/api/v1/market-data/bars", json={**base, "period": "quarterly"}
+        "/api/v2/market-data/bars", json={**base, "period": "quarterly"}
     )
     assert resp_period.status_code == 400
     assert resp_period.json()["error"]["code"] == "UNSUPPORTED_CAPABILITY"
 
     resp_adj = client.post(
-        "/api/v1/market-data/bars", json={**base, "period": "D", "adjustment": "qfq"}
+        "/api/v2/market-data/bars", json={**base, "period": "D", "adjustment": "qfq"}
     )
     assert resp_adj.status_code == 400
     assert resp_adj.json()["error"]["code"] == "UNSUPPORTED_CAPABILITY"
@@ -682,13 +682,13 @@ def test_bars_before_timestamp_pagination(fake_gateway: FakeGateway):
     app = create_app(settings=Settings(align_mode="off"), gateway=fake_gateway)
     with TestClient(app) as page_client:
         resp = page_client.post(
-            "/api/v1/market-data/bars",
+            "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
                 "instrument": {"id": "mt5:EURUSD", "symbol": "EURUSD", "exchange": "MT5"},
                 "period": "60",
                 "adjustment": "none",
-                "barAggregation": "original",
+                "aggregation": "original",
                 "limit": 2,
                 "beforeTimestamp": _ms(datetime(2026, 8, 11, 6, 0, tzinfo=UTC)),
             },
@@ -742,9 +742,9 @@ async def _first_sse_chunk(app, symbol: str = "XAUUSD"):
         "http_version": "1.1",
         "method": "GET",
         "scheme": "http",
-        "path": "/api/v1/market-data/sources/mt5/stream",
-        "raw_path": b"/api/v1/market-data/sources/mt5/stream",
-        "query_string": f"instruments=mt5:{symbol}&period=60&barAggregation=original".encode(),
+        "path": "/api/v2/market-data/sources/mt5/stream",
+        "raw_path": b"/api/v2/market-data/sources/mt5/stream",
+        "query_string": f"instruments=mt5:{symbol}&period=60&aggregation=original".encode(),
         "root_path": "",
         "server": ("test", 80),
         "client": ("test", 1234),
@@ -790,8 +790,8 @@ async def _first_sse_chunk(app, symbol: str = "XAUUSD"):
 
 def test_stream_rejects_unsupported_period(client: TestClient):
     resp = client.get(
-        "/api/v1/market-data/sources/mt5/stream",
-        params={"instruments": "mt5:XAUUSD", "period": "yearly", "barAggregation": "original"},
+        "/api/v2/market-data/sources/mt5/stream",
+        params={"instruments": "mt5:XAUUSD", "period": "yearly", "aggregation": "original"},
     )
     assert resp.status_code == 400
     assert resp.json()["error"]["code"] == "UNSUPPORTED_CAPABILITY"
@@ -800,26 +800,26 @@ def test_stream_rejects_unsupported_period(client: TestClient):
 
 
 def test_bars_europe_traditional_4h_resamples_on_ny_close_boundary(client, fake_gateway: FakeGateway):
-    """europe-traditional 4h：自 H1 按 NY-close 日界（EST 22:00 UTC）聚合，非 UTC 0/4 边界。"""
+    """ny-close 4h：自 H1 按 NY-close 日界（EST 22:00 UTC）聚合，非 UTC 0/4 边界。"""
     # 冬令时（1 月）：NY 日界 17:00 EST = 22:00 UTC；从 22:00 UTC 起 7 根 H1 跨两个 4h 桶
     start = datetime(2026, 1, 5, 22, 0, tzinfo=UTC)
     fake_gateway.rates[("XAUUSD", "60")] = _h1(start, 7)
 
     resp = client.post(
-        "/api/v1/market-data/bars",
+        "/api/v2/market-data/bars",
         json={
             "sourceId": "mt5",
             "instrument": {"id": "mt5:XAUUSD", "symbol": "XAUUSD", "exchange": "MT5"},
             "period": "240",
             "adjustment": "none",
-            "barAggregation": "europe-traditional",
+            "aggregation": "ny-close",
             "limit": 10,
         },
     )
 
     assert resp.status_code == 200
     body = resp.json()["data"]
-    assert body["barAggregation"] == "europe-traditional"
+    assert body["aggregation"] == "ny-close"
     assert [item["timestamp"] for item in body["items"]] == [
         _ms(datetime(2026, 1, 5, 22, 0, tzinfo=UTC)),
         _ms(datetime(2026, 1, 6, 2, 0, tzinfo=UTC)),
@@ -830,20 +830,20 @@ def test_bars_europe_traditional_4h_resamples_on_ny_close_boundary(client, fake_
 
 
 def test_bars_europe_traditional_intraday_keeps_sunday_bars(client, fake_gateway: FakeGateway):
-    """europe-traditional 日内周期（60min）：周日/周一交界棒保留原样，不做日线式合并。"""
+    """ny-close 日内周期（60min）：周日/周一交界棒保留原样，不做日线式合并。"""
     fake_gateway.rates[("XAUUSD", "60")] = [
         Bar(_ms(datetime(2026, 3, 8, 23, 0, tzinfo=UTC)), 10.0, 10.5, 9.9, 10.2, 30.0, 0.0),
         Bar(_ms(datetime(2026, 3, 9, 0, 0, tzinfo=UTC)), 10.2, 10.8, 10.1, 10.6, 200.0, 0.0),
     ]
 
     resp = client.post(
-        "/api/v1/market-data/bars",
+        "/api/v2/market-data/bars",
         json={
             "sourceId": "mt5",
             "instrument": {"id": "mt5:XAUUSD", "symbol": "XAUUSD", "exchange": "MT5"},
             "period": "60",
             "adjustment": "none",
-            "barAggregation": "europe-traditional",
+            "aggregation": "ny-close",
             "limit": 10,
         },
     )
@@ -873,7 +873,7 @@ def test_trading_calendar_crypto_is_linear(client: TestClient):
     """BTCUSD 24/7：未来槽位按周期步长线性外推，无周末缺口。"""
     anchor = _ms(datetime(2026, 9, 25, 12, 0, tzinfo=UTC))  # 周五
     resp = client.post(
-        "/api/v1/market-data/trading-calendar",
+        "/api/v2/market-data/trading-calendar",
         json=_cal_body("BTCUSD", anchor, 48),
     )
 
@@ -892,7 +892,7 @@ def test_trading_calendar_forex_skips_weekend(client: TestClient):
     周六/周日槽位全部缺席，周一恢复。"""
     anchor = _ms(datetime(2026, 9, 25, 12, 0, tzinfo=UTC))  # 周五 12:00 UTC
     resp = client.post(
-        "/api/v1/market-data/trading-calendar",
+        "/api/v2/market-data/trading-calendar",
         json=_cal_body("XAUUSD", anchor, 120),
     )
 
@@ -910,7 +910,7 @@ def test_trading_calendar_caps_at_count(client: TestClient):
     """响应槽数恒 ≤ count（引擎对超长响应整包丢弃）。"""
     anchor = _ms(datetime(2026, 9, 25, 12, 0, tzinfo=UTC))
     resp = client.post(
-        "/api/v1/market-data/trading-calendar",
+        "/api/v2/market-data/trading-calendar",
         json=_cal_body("XAUUSD", anchor, 24),
     )
 
@@ -922,24 +922,24 @@ def test_trading_calendar_rejects_bad_source_and_period(client: TestClient):
     anchor = _ms(datetime(2026, 9, 25, 12, 0, tzinfo=UTC))
 
     resp = client.post(
-        "/api/v1/market-data/trading-calendar", json=_cal_body("BTCUSD", anchor, 10)
+        "/api/v2/market-data/trading-calendar", json=_cal_body("BTCUSD", anchor, 10)
     | {"sourceId": "other"}
     )
     assert resp.status_code == 400
 
     body = _cal_body("BTCUSD", anchor, 10)
     body["period"] = "2h"
-    resp = client.post("/api/v1/market-data/trading-calendar", json=body)
+    resp = client.post("/api/v2/market-data/trading-calendar", json=body)
     assert resp.status_code == 400
 
 
 def test_probe_and_descriptor_declare_trading_calendar(client: TestClient):
     """引擎三重 capability 门（source/instrument/provider）需要两端都声明。"""
-    probe = client.get("/api/v1/market-data/sources/mt5/probe").json()["data"]
+    probe = client.get("/api/v2/market-data/sources/mt5/probe").json()["data"]
     assert probe["capabilities"]["tradingCalendar"] is True
 
     search = client.post(
-        "/api/v1/market-data/instruments/search",
+        "/api/v2/market-data/instruments/search",
         json={"sourceId": "mt5", "keyword": "gold", "limit": 5},
     ).json()["data"]
     assert search["items"][0]["capabilities"]["tradingCalendar"] is True
@@ -993,8 +993,8 @@ def test_stream_serves_multiple_instruments(fake_gateway: FakeGateway):
     body = asyncio.run(
         _collect_sse(
             app,
-            "/api/v1/market-data/sources/mt5/stream",
-            "instruments=mt5:XAUUSD,mt5:EURUSD&period=60&barAggregation=original",
+            "/api/v2/market-data/sources/mt5/stream",
+            "instruments=mt5:XAUUSD,mt5:EURUSD&period=60&aggregation=original",
             lambda text: text.count('"type": "snapshot"') == 2,
         )
     )
@@ -1012,8 +1012,8 @@ def test_stream_hello_is_client_compatible(fake_gateway: FakeGateway):
     body = asyncio.run(
         _collect_sse(
             app,
-            "/api/v1/market-data/sources/mt5/stream",
-            "instruments=mt5:XAUUSD&period=60&barAggregation=original",
+            "/api/v2/market-data/sources/mt5/stream",
+            "instruments=mt5:XAUUSD&period=60&aggregation=original",
             lambda text: '"type": "hello"' in text,
         )
     )
@@ -1037,7 +1037,7 @@ def test_quotes_project_latest_and_previous_close(fake_gateway: FakeGateway):
     body = asyncio.run(
         _collect_sse(
             app,
-            "/api/v1/market-data/sources/mt5/quotes",
+            "/api/v2/market-data/sources/mt5/quotes",
             "instruments=mt5:XAUUSD",
             lambda text: '"type": "quote"' in text,
         )
@@ -1053,7 +1053,7 @@ def test_quotes_project_latest_and_previous_close(fake_gateway: FakeGateway):
 def test_quotes_seed_baseline_when_aligned_snapshot_has_single_bar(fake_gateway: FakeGateway):
     """周日短棒并入周一后快照只剩一根，仍靠历史基准推送报价。
 
-    Exness 默认口径 europe-traditional 会压缩尾部：快照只含周一，投影凑不出
+    Exness 默认口径 ny-close 会压缩尾部：快照只含周一，投影凑不出
     「最新价 + 昨收」。建连时必须用历史日线补齐前一根。
     """
     # 周五收盘到周开盘之间没有数据；快照只剩最后一天，靠历史补出前一根
@@ -1065,7 +1065,7 @@ def test_quotes_seed_baseline_when_aligned_snapshot_has_single_bar(fake_gateway:
     body = asyncio.run(
         _collect_sse(
             app,
-            "/api/v1/market-data/sources/mt5/quotes",
+            "/api/v2/market-data/sources/mt5/quotes",
             "instruments=mt5:XAUUSD",
             lambda text: '"type": "quote"' in text,
         )
@@ -1107,7 +1107,7 @@ def test_quote_projection_without_baseline_returns_none():
 def test_private_network_access_preflight(client: TestClient):
     """公开页面直连本机时 Chrome 的 PNA 预检需要允许头。"""
     resp = client.options(
-        "/api/v1/market-data/bars",
+        "/api/v2/market-data/bars",
         headers={
             "Origin": "https://363045841.github.io",
             "Access-Control-Request-Method": "POST",

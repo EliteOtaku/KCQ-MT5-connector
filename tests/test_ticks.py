@@ -13,7 +13,7 @@ from mt5connector.main import create_app
 from conftest import FakeGateway
 from fastapi.testclient import TestClient
 
-_TICKS_PATH = "/api/v1/market-data/sources/mt5/ticks/stream"
+_TICKS_PATH = "/api/v2/market-data/sources/mt5/ticks/stream"
 
 
 def test_tick_frame_payload_shape():

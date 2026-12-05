@@ -1,7 +1,6 @@
-# V1 行情协议路由：probe / instruments/search / bars + SSE 实时帧端点。
+# V2 行情协议路由：probe / instruments/search / bars + SSE 实时帧端点。
 # 响应统一 {data, requestId} envelope；错误统一 {error:{code,message}, requestId}。
-# bars 的 olderData 判定依赖终端探测，探路窗口必须跨过休市：周末闭市约 49 小时、
-# 节假日连休更长，窗口只覆盖一两个周期时游标落在休市前会探空并误判见底。
+# 市场模型（日界、默认口径、页上限）只在 market_models.py 定义一次，本文件只消费。
 
 from __future__ import annotations
 
@@ -20,32 +19,41 @@ from pydantic import BaseModel, Field
 from . import align
 from .aggregator import Aggregator
 from .bar_aggregation import (
-    ALIGNED_BAR_AGGREGATION,
-    BarAggregation,
     BAR_AGGREGATIONS,
-    EUROPE_TRADITIONAL_BAR_AGGREGATION,
-    ORIGINAL_BAR_AGGREGATION,
+    NY_CLOSE_BAR_AGGREGATION,
+    UTC_BAR_AGGREGATION,
+    BarAggregation,
 )
 from .clock import ServerClock
 from .config import Settings
 from .frames import Bar, frame_payload, hello_payload, ping_payload
 from .gateway import Mt5Gateway
 from .hub import RingEntry, StreamHub
+from .market_models import (
+    MARKET_MODEL_CRYPTO,
+    MarketModel,
+    MarketModelId,
+    build_market_models,
+    resolve_aggregation,
+)
+from .protocol import (
+    MAX_BAR_LIMIT,
+    PROTOCOL_VERSION,
+    SUPPORTED_ADJUSTMENTS,
+    SUPPORTED_PERIODS,
+)
 from .quotes import QuoteProjection
 from .symbols import (
     INSTRUMENT_TYPES,
     SOURCE_ID,
     guess_instrument_type,
     instrument_id,
+    market_model_id_for,
     search_symbols,
-    session_id_for,
     symbol_from_instrument_id,
 )
 from .ticks import TickAggregator, tick_stream_key
 
-SUPPORTED_PERIODS = ("1", "5", "15", "30", "60", "240", "D", "W", "M")
-SUPPORTED_ADJUSTMENTS = ("none",)
-MAX_BAR_LIMIT = 1000
 # 报价基准预取根数：对齐口径合并周日短棒后会少一根，取 5 根保证尾部仍有 ≥2 根。
 QUOTE_SEED_BARS = 5
 # 请求窗口在服务器时间轴上的前置余量（毫秒）：覆盖周末缺口与重采样桶跨度
@@ -60,7 +68,7 @@ _PERIOD_SECONDS = {
 }
 
 logger = logging.getLogger("mt5.routes")
-router = APIRouter(prefix="/api/v1/market-data")
+router = APIRouter(prefix="/api/v2/market-data")
 
 
 def _request_id() -> str:
@@ -74,7 +82,7 @@ def _ok(data: dict) -> dict:
 
 
 def _error(code: str, message: str, status_code: int) -> JSONResponse:
-    """错误 envelope（HTTP 状态码与协议错误码对齐 V1 约定）。"""
+    """错误 envelope（HTTP 状态码与协议错误码对齐 V2 约定）。"""
     return JSONResponse(
         status_code=status_code,
         content={"error": {"code": code, "message": message}, "requestId": _request_id()},
@@ -84,6 +92,26 @@ def _error(code: str, message: str, status_code: int) -> JSONResponse:
 def _alignment_enabled(settings: Settings) -> bool:
     """对齐开关（与 aggregator 同一规则）：off 关，其余对齐到 UTC。"""
     return settings.align_mode != "off"
+
+
+def _market_models(state) -> dict[MarketModelId, MarketModel]:
+    """按当前终端品牌与对齐开关构造市场模型；每次探测/请求都读同一份定义。"""
+    settings: Settings = state.settings
+    gateway: Mt5Gateway = state.gateway
+    return build_market_models(
+        is_exness=bool(getattr(gateway, "is_exness", False)),
+        utc_alignment_enabled=_alignment_enabled(settings),
+    )
+
+
+def _resolve_model_aggregation(
+    models: dict[MarketModelId, MarketModel],
+    symbol: str,
+    requested: BarAggregation | None,
+) -> tuple[MarketModel, BarAggregation]:
+    """按品种所属市场模型解析实际口径；不支持时抛 ValueError。"""
+    model = models[market_model_id_for(symbol)]
+    return model, resolve_aggregation(model, requested)
 
 
 # ── 请求模型 ──
@@ -116,17 +144,16 @@ class BarRequest(BaseModel):
     adjustment: str = "none"
     limit: int = Field(default=300, ge=1, le=MAX_BAR_LIMIT)
     beforeTimestamp: int | None = None
-    barAggregation: BarAggregation | None = None
+    aggregation: BarAggregation | None = None
 
 
 class TradingCalendarRequest(BaseModel):
-    """未来交易日历请求体（V1 协议：未来槽位时间戳的唯一权威来源）。"""
+    """未来交易日历请求体（V2 协议：未来槽位时间戳的唯一权威来源）。"""
 
     sourceId: str
     instrument: InstrumentReference
     period: str
     adjustment: str = "none"
-    barAggregation: BarAggregation | None = None
     anchorTimestamp: int = Field(ge=0)
     count: int = Field(ge=1, le=1000)
 
@@ -136,7 +163,7 @@ class TradingCalendarRequest(BaseModel):
 
 @router.get("/sources/mt5/probe")
 async def probe(request: Request) -> dict:
-    """探测数据源：终端连接状态 + 对齐状态 + 源级能力。"""
+    """探测数据源：终端连接状态 + 对齐状态 + 市场模型 + 源级能力。"""
     state = request.app.state
     gateway: Mt5Gateway = state.gateway
     clock: ServerClock = state.clock
@@ -153,7 +180,6 @@ async def probe(request: Request) -> dict:
         message = str(exc)
 
     aligned = _alignment_enabled(settings) if status != "offline" else False
-    anchor_label = "UTC"
 
     # 状态补充说明：离线时是诊断原因，在线时是对齐摘要（前端聚合源管理直接展示）
     if status == "offline":
@@ -167,35 +193,45 @@ async def probe(request: Request) -> dict:
             source_kind = "配置"
         offset_hours = offset / 60
         offset_text = f"{offset_hours:+g}h" if offset % 60 == 0 else f"{offset}min"
-        message = f"对齐 {anchor_label} · 偏移 {offset_text}（{source_kind}）"
+        message = f"对齐 utc · 偏移 {offset_text}（{source_kind}）"
+
+    models = _market_models(state)
+    supported_aggregations = {
+        aggregation
+        for model in models.values()
+        for aggregation in model.supported_aggregations
+    }
 
     return _ok(
         {
+            "protocolVersion": PROTOCOL_VERSION,
             "status": status,
             "checkedAt": int(time.time() * 1000),
             "latencyMs": round((time.monotonic() - started) * 1000, 1),
             "message": message,
             "alignment": {
                 "enabled": aligned,
-                "anchor": anchor_label if aligned else "off",
+                "anchor": "utc" if aligned else "off",
                 "serverOffsetMinutes": clock.offset_minutes() if status != "offline" else None,
                 "offsetMeasured": clock.is_measured() if status != "offline" else False,
             },
-            # 品牌默认口径：Exness 终端默认修正周日短棒，下游不传 barAggregation 即得修正后序列
-            "defaultBarAggregation": (
-                EUROPE_TRADITIONAL_BAR_AGGREGATION
-                if getattr(gateway, "is_exness", False)
-                else ORIGINAL_BAR_AGGREGATION
-            ),
+            "marketModels": [model.to_wire() for model in models.values()],
             # capabilities 是前端 SourceRouter 的流转筛选依据，必须随 probe 上报
             "capabilities": {
                 "instrumentTypes": list(INSTRUMENT_TYPES),
-                "bars": {"periods": list(SUPPORTED_PERIODS), "adjustments": list(SUPPORTED_ADJUSTMENTS), "barAggregations": list(BAR_AGGREGATIONS)},
-                # 实时 K 线能力：/stream 对全部已声明周期提供 SSE 推送，供前端精确判定，
-                # 不再用 marketTicks 等相邻能力推断
+                "bars": {
+                    "periods": list(SUPPORTED_PERIODS),
+                    "adjustments": list(SUPPORTED_ADJUSTMENTS),
+                    "maxBarsPerRequest": MAX_BAR_LIMIT,
+                },
+                "aggregations": [
+                    aggregation
+                    for aggregation in BAR_AGGREGATIONS
+                    if aggregation in supported_aggregations
+                ],
+                # 实时 K 线能力：/stream 对全部已声明周期提供 SSE 推送
                 "liveBars": True,
-                # 未来槽位时间戳：/trading-calendar 端点提供（crypto 24/7 线性、
-                # 传统资产跳周末），引擎据此渲染未来区真实时刻取代 T+n 相对标签
+                # 未来槽位时间戳：/trading-calendar 端点提供
                 "tradingCalendar": True,
             },
         }
@@ -225,7 +261,7 @@ async def search_instruments(body: SearchRequest, request: Request):
 
 
 def _descriptor(meta) -> dict:
-    """SymbolMeta → V1 InstrumentDescriptor。"""
+    """SymbolMeta → V2 InstrumentDescriptor。"""
     item: dict = {
         "id": instrument_id(meta.name),
         "sourceId": SOURCE_ID,
@@ -233,7 +269,7 @@ def _descriptor(meta) -> dict:
         "name": meta.description or meta.name,
         "instrumentType": guess_instrument_type(meta.name),
         "exchange": "MT5",
-        "sessionId": session_id_for(meta.name),
+        "marketModelId": market_model_id_for(meta.name),
         "providerRef": {"symbol": meta.name},
         "capabilities": {
             "bars": {"periods": list(SUPPORTED_PERIODS), "adjustments": list(SUPPORTED_ADJUSTMENTS)},
@@ -253,8 +289,7 @@ def _descriptor(meta) -> dict:
 
 
 def _is_trading_slot(ts_ms: int, crypto: bool) -> bool:
-    """槽位是否为交易时段：crypto 24/7 全周；传统资产跳周六/周日（UTC 判定，
-    轴显示口径与对齐锚一致；Exness 周日短棒按用户口径不建模）。"""
+    """槽位是否为交易时段：crypto 24/7 全周；传统资产跳周六/周日。"""
     if crypto:
         return True
     return datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).weekday() < 5
@@ -262,18 +297,13 @@ def _is_trading_slot(ts_ms: int, crypto: bool) -> bool:
 
 @router.post("/trading-calendar")
 async def trading_calendar(body: TradingCalendarRequest, request: Request):
-    """未来槽位交易日历：从 anchor 起按周期步长外推 count 个未来时间戳。
-
-    crypto 24/7 线性外推；传统资产跳周六/周日（周五收/周一开的精确时刻不
-    建模——轴显示粒度足够，且与下游"周日短棒不入状态机"口径一致）。
-    futureTimestamps 恒 ≤ count（引擎对超长响应整包丢弃）。
-    """
+    """未来槽位交易日历：从 anchor 起按周期步长外推 count 个未来时间戳。"""
     if body.sourceId != SOURCE_ID:
         return _error("INVALID_REQUEST", f"unknown sourceId: {body.sourceId}", 400)
     if body.period not in SUPPORTED_PERIODS:
         return _error("INVALID_REQUEST", f"unsupported period: {body.period}", 400)
     step_ms = _PERIOD_SECONDS[body.period] * 1000
-    crypto = guess_instrument_type(body.instrument.symbol) == "crypto"
+    crypto = market_model_id_for(body.instrument.symbol) == MARKET_MODEL_CRYPTO
 
     future: list[int] = []
     cursor = body.anchorTimestamp
@@ -293,7 +323,7 @@ async def trading_calendar(body: TradingCalendarRequest, request: Request):
 
 @router.post("/bars")
 async def fetch_bars(body: BarRequest, request: Request):
-    """拉取 K 线：日内原生 + 偏移校正；4h/日/周/月对齐开启时重采样（H1/D1 源）。"""
+    """拉取 K 线：原生周期 + 偏移校正；高周期按市场模型声明的口径重采样。"""
     state = request.app.state
     gateway: Mt5Gateway = state.gateway
     clock: ServerClock = state.clock
@@ -307,10 +337,14 @@ async def fetch_bars(body: BarRequest, request: Request):
         return _error("UNSUPPORTED_CAPABILITY", f"unsupported adjustment: {body.adjustment}", 400)
 
     try:
+        _, aggregation = _resolve_model_aggregation(
+            _market_models(state), _symbol_of(body), body.aggregation
+        )
+    except ValueError as exc:
+        return _error("UNSUPPORTED_CAPABILITY", str(exc), 400)
+
+    try:
         offset = await clock.ensure_fresh()
-        aggregation = _resolve_aggregation(gateway, body.barAggregation)
-        if aggregation == ALIGNED_BAR_AGGREGATION and not _alignment_enabled(settings):
-            return _error("UNSUPPORTED_CAPABILITY", "aligned bar aggregation is unavailable", 400)
         bars = await _load_by_aggregation(gateway, body, aggregation, offset)
         older = await _resolve_older_status(gateway, bars, body, offset)
     except Exception as exc:  # noqa: BLE001 — 终端/品种错误统一 502
@@ -320,7 +354,7 @@ async def fetch_bars(body: BarRequest, request: Request):
             "instrumentId": body.instrument.id,
             "period": body.period,
             "adjustment": body.adjustment,
-            "barAggregation": aggregation,
+            "aggregation": aggregation,
             "timezone": "UTC",
             "volumeUnit": "tickVolume",
             "items": [
@@ -351,18 +385,8 @@ async def _resolve_older_status(
 ) -> str:
     """判定向前翻页是否还有更多数据（olderData 协议字段）。
 
-    旧实现用「最早 bar 到游标的覆盖时间」占名义窗口跨度的比例推断。它无法区分
-    两种不满页：周末闭市造成的根数缺口与终端历史真的到底。且 48h 取数余量对小
-    周期占比过大——1 分钟周期 1000 根只覆盖 16.7h，而阈值是 32.3h，不满页必然
-    判 exhausted，SVP 等指标明细只加载两页就停。
-
-    现语义：满页（>= limit）必然还有；不满页向终端探测取数窗口左侧的若干段，
+    满页（>= limit）必然还有；不满页向终端探测取数窗口左侧的若干段，
     任一段非空即 available、全部为空才 exhausted。判定基于终端事实而非阈值。
-    探路窗口必须跨过休市：周末闭市约 49 小时、节假日连休可更长，只探一两个周期时
-    游标落在休市前（如周日 21:00）会探到空，把「休市」误判成「历史到底」。故先探
-    72 小时，仍为空再探 14 天。探测异常记 warning 并保守判见底，但不影响本页返回。
-    无游标（首次请求）不做探测：首屏不满通常是终端历史本来就浅，由下游按
-    truncated 表达窗口未覆盖。
     """
     if len(bars) >= body.limit:
         return "available"
@@ -405,17 +429,6 @@ def _utc_bars(raw: list[Bar], offset_minutes: int) -> list[Bar]:
     ]
 
 
-def _resolve_aggregation(gateway: Mt5Gateway, value: BarAggregation | None) -> BarAggregation:
-    """解析实际聚合口径：缺省时按品牌默认——Exness 默认 europe-traditional（底层修正周日短棒），其余 original。"""
-    if value is not None:
-        return value
-    return (
-        EUROPE_TRADITIONAL_BAR_AGGREGATION
-        if getattr(gateway, "is_exness", False)
-        else ORIGINAL_BAR_AGGREGATION
-    )
-
-
 async def _load_by_aggregation(
     gateway: Mt5Gateway,
     body: BarRequest,
@@ -424,20 +437,13 @@ async def _load_by_aggregation(
 ) -> list[Bar]:
     """按聚合口径取一段序列；REST 与报价基准共用，两处必须看到同一套边界。
 
-    europe-traditional：非加密品种的 4h 与日线自 H1 按 NY-close 日界聚合，
-    对齐主流经纪商的收线与交易日——周开盘（纽约 17:00）落在日界上，周日只有 2 小时，
-    天然属于当天完整的交易日，不需要再单独合并短棒。
-    加密 24/7 的周日是完整交易日，任何周期都原生透传，不做修正。
+    ny-close：4h 与日线自 H1 按纽约 17:00 日界聚合；其余周期保持原生。
+    utc：高周期按 UTC 自然边界重采样。
+    original：原生周期，仅做伪 UTC → 真 UTC 校正。
     """
-    crypto = guess_instrument_type(body.instrument.symbol) == "crypto"
-    ny_close = (
-        aggregation == EUROPE_TRADITIONAL_BAR_AGGREGATION
-        and not crypto
-        and body.period in ("240", "D")
-    )
-    if ny_close:
+    if aggregation == NY_CLOSE_BAR_AGGREGATION and body.period in ("240", "D"):
         return await _load_series(gateway, body, "ny_close", offset)
-    mode = "utc" if aggregation == ALIGNED_BAR_AGGREGATION else "none"
+    mode = "utc" if aggregation == UTC_BAR_AGGREGATION else "none"
     return await _load_series(gateway, body, mode, offset)
 
 
@@ -449,8 +455,8 @@ async def _load_series(
 ) -> list[Bar]:
     """按重采样口径与游标组装最终序列（升序、末位为最新，最多 limit 根）。
 
-    resample_mode："none"（原生周期透传）/"utc"（aligned，UTC 自然边界）/
-    "ny_close"（europe-traditional 4h，纽约 17:00 日界自 H1 聚合）。
+    resample_mode："none"（原生周期透传）/"utc"（UTC 自然边界）/
+    "ny_close"（纽约 17:00 日界自 H1 聚合）。
     """
     period = body.period
     limit = body.limit
@@ -530,14 +536,28 @@ def _sse_data(payload: dict[str, object]) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+def _resolve_stream_keys(
+    models: dict[MarketModelId, MarketModel],
+    parsed: list[tuple[str, str]],
+    period: str,
+    aggregation: BarAggregation | None,
+) -> list[tuple[tuple[str, str, str], str]]:
+    """为每个品种解析市场模型口径；返回 (订阅键, instrumentId) 列表。"""
+    keys: list[tuple[tuple[str, str, str], str]] = []
+    for instrument_id_value, symbol in parsed:
+        _, resolved = _resolve_model_aggregation(models, symbol, aggregation)
+        keys.append(((symbol, period, resolved), instrument_id_value))
+    return keys
+
+
 @router.get("/sources/mt5/stream")
 async def stream(
     instruments: str,
     period: str,
     request: Request,
-    barAggregation: BarAggregation | None = None,
+    aggregation: BarAggregation | None = None,
 ):
-    """一个连接承载一组品种的实时 K 线；周期与聚合是连接参数，帧只带 instrumentId。"""
+    """一个连接承载一组品种的实时 K 线；周期与口径是连接参数，帧只带 instrumentId。"""
     state = request.app.state
     if period not in SUPPORTED_PERIODS:
         return _error("UNSUPPORTED_CAPABILITY", f"unsupported period: {period}", 400)
@@ -546,17 +566,18 @@ async def stream(
     except ValueError as exc:
         return _error("INVALID_REQUEST", str(exc), 400)
 
-    bar_aggregation = _resolve_aggregation(state.gateway, barAggregation)
-    if bar_aggregation == ALIGNED_BAR_AGGREGATION and not _alignment_enabled(state.settings):
-        return _error("UNSUPPORTED_CAPABILITY", "aligned bar aggregation is unavailable", 400)
+    try:
+        resolved = _resolve_stream_keys(_market_models(state), parsed, period, aggregation)
+    except ValueError as exc:
+        return _error("UNSUPPORTED_CAPABILITY", str(exc), 400)
 
     hub: StreamHub = state.hub
     aggregator: Aggregator = state.aggregator
     settings: Settings = state.settings
     # MT5 品种名大小写敏感，直接使用请求里的品种名，不做大小写归一
     subscriptions = [
-        ((symbol, period, bar_aggregation), hub.register((symbol, period, bar_aggregation)))
-        for _, symbol in parsed
+        (key, hub.register(key))
+        for key, _ in resolved
     ]
     for key, _ in subscriptions:
         aggregator.ensure(key, resnapshot=True)
@@ -569,7 +590,8 @@ async def stream(
         try:
             yield _sse_data(
                 hello_payload(
-                    tuple(instrument_id for instrument_id, _ in parsed), settings.snapshot_bars
+                    tuple(instrument_id_value for _, instrument_id_value in resolved),
+                    settings.snapshot_bars,
                 )
             )
             while True:
@@ -603,34 +625,33 @@ async def quotes(instruments: str, request: Request):
     except ValueError as exc:
         return _error("INVALID_REQUEST", str(exc), 400)
 
-    aggregation = _resolve_aggregation(state.gateway, None)
-    if aggregation == ALIGNED_BAR_AGGREGATION and not _alignment_enabled(state.settings):
-        return _error("UNSUPPORTED_CAPABILITY", "aligned bar aggregation is unavailable", 400)
+    models = _market_models(state)
+    try:
+        resolved = _resolve_stream_keys(models, parsed, "D", None)
+    except ValueError as exc:
+        return _error("UNSUPPORTED_CAPABILITY", str(exc), 400)
 
     hub: StreamHub = state.hub
     aggregator: Aggregator = state.aggregator
     settings: Settings = state.settings
-    subscriptions = [
-        ((symbol, "D", aggregation), hub.register((symbol, "D", aggregation)))
-        for _, symbol in parsed
-    ]
+    subscriptions = [(key, hub.register(key)) for key, _ in resolved]
     for key, _ in subscriptions:
         aggregator.ensure(key, resnapshot=True)
 
     projection = QuoteProjection()
-    # 对齐口径会把尾部压到一根（Exness 的 europe-traditional 并入周日短棒），
+    # 对齐口径会把尾部压到一根（Exness 的 ny-close 并入周日短棒），
     # 建连时先用历史日线补齐基准，否则投影永远凑不出「最新价 + 昨收」。
     try:
         offset = await state.clock.ensure_fresh()
     except Exception:  # noqa: BLE001 — 偏移取不到时按 0 兜底，不阻断连接建立
         offset = 0
-    for instrument_id_value, symbol in parsed:
+    for (symbol, _, aggregation), instrument_id_value in resolved:
         body = BarRequest(
             sourceId=SOURCE_ID,
             instrument=InstrumentReference(id=instrument_id_value, symbol=symbol),
-            period="daily",
+            period="D",
             limit=QUOTE_SEED_BARS,
-            barAggregation=aggregation,
+            aggregation=aggregation,
         )
         try:
             seeded = await _load_by_aggregation(gateway, body, aggregation, offset)
@@ -645,7 +666,7 @@ async def quotes(instruments: str, request: Request):
         seq = 1
         try:
             yield _sse_data(
-                hello_payload(tuple(instrument_id for instrument_id, _ in parsed), 0)
+                hello_payload(tuple(instrument_id_value for _, instrument_id_value in resolved), 0)
             )
             while True:
                 try:
@@ -672,7 +693,7 @@ async def quotes(instruments: str, request: Request):
 
 @router.get("/sources/mt5/ticks/stream")
 async def ticks_stream(symbol: str, request: Request):
-    """单连接固定订阅一个 symbol 的逐笔 tick 流；tick 与 period / barAggregation 无关。
+    """单连接固定订阅一个 symbol 的逐笔 tick 流；tick 与 period / aggregation 无关。
 
     新订阅只推送建立之后的 tick；断线重连凭 Last-Event-ID 从环形缓冲补帧。
     """

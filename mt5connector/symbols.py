@@ -1,10 +1,11 @@
-# 品种目录工具：品种类型启发式与关键字搜索（纯函数，pytest 直接覆盖）。
+# 品种目录工具：品种类型启发式、市场模型归属与关键字搜索（纯函数，pytest 直接覆盖）。
 
 from __future__ import annotations
 
 from .gateway import SymbolMeta
+from .market_models import MARKET_MODEL_CRYPTO, MARKET_MODEL_FX, MarketModelId
 
-# 协议 InstrumentType 枚举（market-data-v1）
+# 协议 InstrumentType 枚举（market-data-v2）
 INSTRUMENT_TYPES = ("stock", "index", "fund", "etf", "future", "option", "forex", "crypto", "unknown")
 
 # 数据源身份；品种 ID 与选择器、实时订阅、帧载荷共用同一前缀
@@ -41,22 +42,16 @@ _METALS_PREFIXES = ("XAU", "XAG", "XPT", "XPD")
 _FIAT_SUFFIXES = ("USD", "JPY", "EUR", "GBP", "CHF", "AUD", "NZD", "CAD")
 
 
-# 市场模型标识：KCQ 按它选择交易日边界。外汇/金属/指数在纽约 17:00 收盘，
-# 交易日从那里切分；加密 24/7 按 UTC 自然日。两个 id 与 KCQ 的会话配置一一对应。
-SESSION_FX = "MT5-FX"
-SESSION_CRYPTO = "MT5-CRYPTO"
-
-
-def session_id_for(symbol: str) -> str:
-    """品种所属的市场模型标识（KCQ 会话键）。
+def market_model_id_for(symbol: str) -> MarketModelId:
+    """品种所属的市场模型标识。
 
     加密 24/7 的周日是完整交易日，按 UTC 自然日；其余品种（外汇、金属、指数、股票等）
-    跟随经纪商的纽约 17:00 收盘日界，周开盘后的 2 小时属于当天完整的交易日。
+    跟随经纪商的纽约 17:00 收盘日界。
 
     @param symbol 品种代码
-    @returns 会话标识 MT5-CRYPTO / MT5-FX
+    @returns 市场模型标识 MT5-CRYPTO / MT5-FX
     """
-    return SESSION_CRYPTO if guess_instrument_type(symbol) == "crypto" else SESSION_FX
+    return MARKET_MODEL_CRYPTO if guess_instrument_type(symbol) == "crypto" else MARKET_MODEL_FX
 
 
 def guess_instrument_type(symbol: str) -> str:
