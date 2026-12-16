@@ -14,9 +14,9 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
 
 from . import align
+from . import protocol_models as pm
 from .aggregator import Aggregator
 from .bar_aggregation import (
     BAR_AGGREGATIONS,
@@ -76,17 +76,25 @@ def _request_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
-def _ok(data: dict) -> dict:
-    """成功 envelope。"""
-    return {"data": data, "requestId": _request_id()}
+def _ok(data: object) -> dict:
+    """按协议生成的成功 envelope 输出。"""
+    payload = (
+        data.model_dump(mode="json", by_alias=True, exclude_unset=True)
+        if hasattr(data, "model_dump")
+        else data
+    )
+    return pm.SuccessEnvelope(data=payload, requestId=_request_id()).model_dump(
+        mode="json", by_alias=True, exclude_unset=True
+    )
 
 
 def _error(code: str, message: str, status_code: int) -> JSONResponse:
-    """错误 envelope（HTTP 状态码与协议错误码对齐 V2 约定）。"""
-    return JSONResponse(
-        status_code=status_code,
-        content={"error": {"code": code, "message": message}, "requestId": _request_id()},
-    )
+    """按协议生成的错误 envelope 输出。"""
+    payload = pm.ErrorEnvelope(
+        error=pm.ErrorBody(code=pm.ProtocolErrorCode(code), message=message),
+        requestId=_request_id(),
+    ).model_dump(mode="json", by_alias=True, exclude_unset=True)
+    return JSONResponse(status_code=status_code, content=payload)
 
 
 def _alignment_enabled(settings: Settings) -> bool:
@@ -117,151 +125,89 @@ def _resolve_model_aggregation(
 # ── 请求模型 ──
 
 
-class SearchRequest(BaseModel):
-    """品种搜索请求体。"""
-
-    sourceId: str
-    keyword: str = Field(min_length=1, max_length=128)
-    limit: int = Field(ge=1, le=100)
-    instrumentTypes: list[str] | None = None
-
-
-class InstrumentReference(BaseModel):
-    """品种身份引用（客户端原样带回）。"""
-
-    id: str
-    symbol: str
-    exchange: str | None = None
-    providerRef: dict[str, str | float | bool] | None = None
-
-
-class BarRequest(BaseModel):
-    """K 线请求体（游标分页）。"""
-
-    sourceId: str
-    instrument: InstrumentReference
-    period: str
-    adjustment: str = "none"
-    limit: int = Field(default=300, ge=1, le=MAX_BAR_LIMIT)
-    beforeTimestamp: int | None = None
-    aggregation: BarAggregation | None = None
-
-
-class TradingCalendarRequest(BaseModel):
-    """未来交易日历请求体（V2 协议：未来槽位时间戳的唯一权威来源）。"""
-
-    sourceId: str
-    instrument: InstrumentReference
-    period: str
-    adjustment: str = "none"
-    anchorTimestamp: int = Field(ge=0)
-    count: int = Field(ge=1, le=1000)
-
-
-# ── probe ──
-
+# 请求与响应 DTO 均来自 Schema 生成的 protocol_models。
 
 @router.get("/sources/mt5/probe")
 async def probe(request: Request) -> dict:
-    """探测数据源：终端连接状态 + 对齐状态 + 市场模型 + 源级能力。"""
+    """探测数据源：终端状态、市场模型与源级能力声明。"""
     state = request.app.state
     gateway: Mt5Gateway = state.gateway
     clock: ServerClock = state.clock
     settings: Settings = state.settings
-    started = time.monotonic()
-
+    status = "online"
+    message = ""
     try:
         summary = await gateway.terminal_summary()
-        status = "online" if summary.get("connected") else "degraded"
-        message = ""
-    except Exception as exc:  # noqa: BLE001 — probe 失败即离线，不抛 500
-        summary = {}
+        if not summary.get("connected"):
+            status = "degraded"
+    except Exception as exc:  # noqa: BLE001 — probe 失败降级为离线，不返回 500
         status = "offline"
         message = str(exc)
-
     aligned = _alignment_enabled(settings) if status != "offline" else False
-
-    # 状态补充说明：离线时是诊断原因，在线时是对齐摘要（前端聚合源管理直接展示）
-    if status == "offline":
-        pass
-    elif not aligned:
-        message = "对齐关闭（原生周期）"
-    else:
-        offset = clock.offset_minutes()
-        source_kind = "实测" if clock.is_measured() else "默认"
-        if settings.server_utc_offset_override is not None:
-            source_kind = "配置"
-        offset_hours = offset / 60
-        offset_text = f"{offset_hours:+g}h" if offset % 60 == 0 else f"{offset}min"
-        message = f"对齐 utc · 偏移 {offset_text}（{source_kind}）"
-
+    if status != "offline":
+        if not aligned:
+            message = "对齐关闭，原始周期"
+        else:
+            offset = clock.offset_minutes()
+            source_kind = "实测" if clock.is_measured() else "默认"
+            if settings.server_utc_offset_override is not None:
+                source_kind = "覆盖"
+            offset_hours = offset / 60
+            offset_text = f"{offset_hours:+g}h" if offset % 60 == 0 else f"{offset}min"
+            message = f"服务器 utc 与 偏移 {offset_text}（{source_kind}）"
     models = _market_models(state)
     supported_aggregations = {
         aggregation
         for model in models.values()
-        for aggregation in model.supported_aggregations
+        for aggregation in (model.supported_aggregations or ())
     }
-
-    return _ok(
-        {
-            "protocolVersion": PROTOCOL_VERSION,
-            "status": status,
-            "checkedAt": int(time.time() * 1000),
-            "latencyMs": round((time.monotonic() - started) * 1000, 1),
-            "message": message,
-            "alignment": {
-                "enabled": aligned,
-                "anchor": "utc" if aligned else "off",
-                "serverOffsetMinutes": clock.offset_minutes() if status != "offline" else None,
-                "offsetMeasured": clock.is_measured() if status != "offline" else False,
-            },
-            "marketModels": [model.to_wire() for model in models.values()],
-            # capabilities 是前端 SourceRouter 的流转筛选依据，必须随 probe 上报
-            "capabilities": {
-                "instrumentTypes": list(INSTRUMENT_TYPES),
-                "bars": {
-                    "periods": list(SUPPORTED_PERIODS),
-                    "adjustments": list(SUPPORTED_ADJUSTMENTS),
-                    "maxBarsPerRequest": MAX_BAR_LIMIT,
-                },
-                "aggregations": [
-                    aggregation
-                    for aggregation in BAR_AGGREGATIONS
-                    if aggregation in supported_aggregations
-                ],
-                # 实时 K 线能力：/stream 对全部已声明周期提供 SSE 推送
-                "liveBars": True,
-                # 未来槽位时间戳：/trading-calendar 端点提供
-                "tradingCalendar": True,
-            },
-        }
-    )
+    capabilities = {
+        "instrumentTypes": list(INSTRUMENT_TYPES),
+        "bars": {
+            "periods": list(SUPPORTED_PERIODS),
+            "adjustments": list(SUPPORTED_ADJUSTMENTS),
+            "maxBarsPerRequest": MAX_BAR_LIMIT,
+        },
+        "aggregations": [
+            aggregation for aggregation in BAR_AGGREGATIONS
+            if aggregation in supported_aggregations
+        ],
+        "liveBars": True,
+        "timeShare": False,
+    }
+    payload = {
+        "protocolVersion": PROTOCOL_VERSION,
+        "status": status,
+        "checkedAt": int(time.time() * 1000),
+        "marketModels": [model.to_wire() for model in models.values()],
+        "capabilities": capabilities,
+    }
+    if message:
+        payload["message"] = message
+    return _ok(pm.ProbeData.model_validate(payload))
 
 
 # ── instruments/search ──
 
 
 @router.post("/instruments/search")
-async def search_instruments(body: SearchRequest, request: Request):
-    """搜索终端品种目录：代码/描述子串匹配。"""
+async def search_instruments(body: pm.InstrumentSearchRequest, request: Request):
+    """搜索终端品种目录。"""
     gateway: Mt5Gateway = request.app.state.gateway
     if body.sourceId != SOURCE_ID:
         return _error("INVALID_REQUEST", f"unknown sourceId: {body.sourceId}", 400)
-    invalid = [cls for cls in (body.instrumentTypes or []) if cls not in INSTRUMENT_TYPES]
-    if invalid:
-        return _error("INVALID_REQUEST", f"unknown instrumentTypes: {invalid}", 400)
     try:
         catalog = await gateway.symbols()
     except Exception as exc:  # noqa: BLE001 — 终端不可用统一 502
         return _error("UPSTREAM_UNAVAILABLE", str(exc), 502)
-
-    matched = search_symbols(catalog, body.keyword, body.limit, body.instrumentTypes)
+    instrument_types = [item.value for item in body.instrumentTypes] if body.instrumentTypes else None
+    matched = search_symbols(catalog, body.keyword, body.limit, instrument_types)
     items = [_descriptor(meta) for meta in matched]
-    return _ok({"items": items})
+    return _ok(pm.InstrumentSearchData.model_validate({"items": items}))
 
 
 def _descriptor(meta) -> dict:
-    """SymbolMeta → V2 InstrumentDescriptor。"""
+    """SymbolMeta → 协议品种描述。"""
     item: dict = {
         "id": instrument_id(meta.name),
         "sourceId": SOURCE_ID,
@@ -270,10 +216,12 @@ def _descriptor(meta) -> dict:
         "instrumentType": guess_instrument_type(meta.name),
         "exchange": "MT5",
         "marketModelId": market_model_id_for(meta.name),
+        "volumeUnit": "tickVolume",
         "providerRef": {"symbol": meta.name},
         "capabilities": {
             "bars": {"periods": list(SUPPORTED_PERIODS), "adjustments": list(SUPPORTED_ADJUSTMENTS)},
             "tradingCalendar": True,
+            "timeShare": False,
         },
     }
     if meta.currency:
@@ -285,29 +233,29 @@ def _descriptor(meta) -> dict:
     return item
 
 
-# ── trading-calendar ──
-
-
 def _is_trading_slot(ts_ms: int, crypto: bool) -> bool:
-    """槽位是否为交易时段：crypto 24/7 全周；传统资产跳周六/周日。"""
+    """判断槽位是否为交易时段：crypto 24/7 全周，传统资产排除周末。"""
     if crypto:
         return True
     return datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).weekday() < 5
 
 
 @router.post("/trading-calendar")
-async def trading_calendar(body: TradingCalendarRequest, request: Request):
-    """未来槽位交易日历：从 anchor 起按周期步长外推 count 个未来时间戳。"""
+async def trading_calendar(body: pm.TradingCalendarRequest, request: Request):
+    """计算未来交易日历槽位。"""
     if body.sourceId != SOURCE_ID:
         return _error("INVALID_REQUEST", f"unknown sourceId: {body.sourceId}", 400)
-    if body.period not in SUPPORTED_PERIODS:
-        return _error("INVALID_REQUEST", f"unsupported period: {body.period}", 400)
-    step_ms = _PERIOD_SECONDS[body.period] * 1000
-    crypto = market_model_id_for(body.instrument.symbol) == MARKET_MODEL_CRYPTO
-
+    period = body.period.value
+    if period not in SUPPORTED_PERIODS:
+        return _error("INVALID_REQUEST", f"unsupported period: {period}", 400)
+    step_ms = _PERIOD_SECONDS[period] * 1000
+    try:
+        symbol = _symbol_from_reference(body.instrument)
+    except ValueError as exc:
+        return _error("INVALID_REQUEST", str(exc), 400)
+    crypto = market_model_id_for(symbol) == MARKET_MODEL_CRYPTO
     future: list[int] = []
     cursor = body.anchorTimestamp
-    # 步进上限兜底：传统资产周末密度下 4×count 步内必凑满（防死循环）
     max_steps = body.count * 4 + 7
     steps = 0
     while len(future) < body.count and steps < max_steps:
@@ -315,73 +263,73 @@ async def trading_calendar(body: TradingCalendarRequest, request: Request):
         steps += 1
         if _is_trading_slot(cursor, crypto):
             future.append(cursor)
-    return _ok({"anchorTimestamp": body.anchorTimestamp, "futureTimestamps": future})
+    return _ok(pm.TradingCalendarData(futureTimestamps=future))
 
 
 # ── bars ──
 
 
 @router.post("/bars")
-async def fetch_bars(body: BarRequest, request: Request):
-    """拉取 K 线：原生周期 + 偏移校正；高周期按市场模型声明的口径重采样。"""
+async def fetch_bars(body: pm.BarsRequest, request: Request):
+    """读取 K 线：原始/对齐周期并按市场模型确认口径。"""
     state = request.app.state
     gateway: Mt5Gateway = state.gateway
     clock: ServerClock = state.clock
-    settings: Settings = state.settings
-
     if body.sourceId != SOURCE_ID:
         return _error("INVALID_REQUEST", f"unknown sourceId: {body.sourceId}", 400)
-    if body.period not in SUPPORTED_PERIODS:
-        return _error("UNSUPPORTED_CAPABILITY", f"unsupported period: {body.period}", 400)
-    if body.adjustment not in SUPPORTED_ADJUSTMENTS:
-        return _error("UNSUPPORTED_CAPABILITY", f"unsupported adjustment: {body.adjustment}", 400)
-
+    period = body.period.value
+    adjustment = body.adjustment.value
+    aggregation = body.aggregation.value
+    if period not in SUPPORTED_PERIODS:
+        return _error("UNSUPPORTED_CAPABILITY", f"unsupported period: {period}", 400)
+    if adjustment not in SUPPORTED_ADJUSTMENTS:
+        return _error("UNSUPPORTED_CAPABILITY", f"unsupported adjustment: {adjustment}", 400)
     try:
-        _, aggregation = _resolve_model_aggregation(
-            _market_models(state), _symbol_of(body), body.aggregation
+        _, resolved_aggregation = _resolve_model_aggregation(
+            _market_models(state), _symbol_of(body), aggregation
         )
     except ValueError as exc:
         return _error("UNSUPPORTED_CAPABILITY", str(exc), 400)
-
     try:
         offset = await clock.ensure_fresh()
-        bars = await _load_by_aggregation(gateway, body, aggregation, offset)
+        bars = await _load_by_aggregation(gateway, body, resolved_aggregation, offset)
         older = await _resolve_older_status(gateway, bars, body, offset)
     except Exception as exc:  # noqa: BLE001 — 终端/品种错误统一 502
         return _error("UPSTREAM_UNAVAILABLE", str(exc), 502)
-    return _ok(
+    items = [
         {
-            "instrumentId": body.instrument.id,
-            "period": body.period,
-            "adjustment": body.adjustment,
-            "aggregation": aggregation,
-            "timezone": "UTC",
-            "volumeUnit": "tickVolume",
-            "items": [
-                {
-                    "timestamp": bar.time_ms,
-                    "open": bar.open,
-                    "high": bar.high,
-                    "low": bar.low,
-                    "close": bar.close,
-                    "volume": bar.volume,
-                    "turnover": bar.turnover,
-                }
-                for bar in bars
-            ],
-            "olderData": older,
+            "timestamp": bar.time_ms,
+            "open": bar.open,
+            "high": bar.high,
+            "low": bar.low,
+            "close": bar.close,
+            "volume": bar.volume,
+            "turnover": bar.turnover,
         }
-    )
+        for bar in bars
+    ]
+    return _ok(pm.BarsData.model_validate({"items": items, "olderData": older}))
 
 
-def _symbol_of(body: BarRequest) -> str:
-    """取终端品种名：providerRef.symbol 优先，缺省用 instrument.symbol。"""
-    ref = body.instrument.providerRef
-    return ref.get("symbol", body.instrument.symbol) if ref else body.instrument.symbol
+def _symbol_from_reference(instrument: pm.InstrumentReference) -> str:
+    """从协议引用取终端品种名：providerRef.symbol 优先，其次规范 ID。"""
+    ref = instrument.providerRef.root
+    value = ref.get("symbol")
+    if isinstance(value, str) and value:
+        return value
+    symbol = symbol_from_instrument_id(instrument.id)
+    if symbol is not None:
+        return symbol
+    raise ValueError(f"cannot resolve MT5 symbol from {instrument.id}")
+
+
+def _symbol_of(body: pm.BarsRequest) -> str:
+    """取请求引用的终端品种名。"""
+    return _symbol_from_reference(body.instrument)
 
 
 async def _resolve_older_status(
-    gateway: Mt5Gateway, bars: list[Bar], body: BarRequest, offset: int
+    gateway: Mt5Gateway, bars: list[Bar], body: pm.BarsRequest, offset: int
 ) -> str:
     """判定向前翻页是否还有更多数据（olderData 协议字段）。
 
@@ -393,7 +341,7 @@ async def _resolve_older_status(
     if body.beforeTimestamp is None or not bars:
         return "exhausted"
 
-    period_ms = _PERIOD_SECONDS[body.period] * 1000
+    period_ms = _PERIOD_SECONDS[body.period.value] * 1000
     # 取数窗口左端（服务器时间轴，与 _load_series 一致）：窗口内不满页既可能是休市
     # 缺口也可能是历史到底，只有窗口之外还有 bar 才说明终端仍有更早数据。
     window_start_server_ms = (
@@ -403,13 +351,13 @@ async def _resolve_older_status(
         try:
             probe = await gateway.copy_rates_range(
                 _symbol_of(body),
-                body.period,
+                body.period.value,
                 window_start_server_ms - span_ms,
                 window_start_server_ms - 1,
             )
         except Exception as exc:  # noqa: BLE001 — 探测失败保守判见底，不影响本页数据返回
             logger.warning(
-                "olderData probe failed for %s %s: %s", _symbol_of(body), body.period, exc
+                "olderData probe failed for %s %s: %s", _symbol_of(body), body.period.value, exc
             )
             return "exhausted"
         if probe:
@@ -431,7 +379,7 @@ def _utc_bars(raw: list[Bar], offset_minutes: int) -> list[Bar]:
 
 async def _load_by_aggregation(
     gateway: Mt5Gateway,
-    body: BarRequest,
+    body: pm.BarsRequest,
     aggregation: str,
     offset: int,
 ) -> list[Bar]:
@@ -441,7 +389,7 @@ async def _load_by_aggregation(
     utc：高周期按 UTC 自然边界重采样。
     original：原生周期，仅做伪 UTC → 真 UTC 校正。
     """
-    if aggregation == NY_CLOSE_BAR_AGGREGATION and body.period in ("240", "D"):
+    if aggregation == NY_CLOSE_BAR_AGGREGATION and body.period.value in ("240", "D"):
         return await _load_series(gateway, body, "ny_close", offset)
     mode = "utc" if aggregation == UTC_BAR_AGGREGATION else "none"
     return await _load_series(gateway, body, mode, offset)
@@ -449,7 +397,7 @@ async def _load_by_aggregation(
 
 async def _load_series(
     gateway: Mt5Gateway,
-    body: BarRequest,
+    body: pm.BarsRequest,
     resample_mode: str,
     offset: int,
 ) -> list[Bar]:
@@ -458,7 +406,7 @@ async def _load_series(
     resample_mode："none"（原生周期透传）/"utc"（UTC 自然边界）/
     "ny_close"（纽约 17:00 日界自 H1 聚合）。
     """
-    period = body.period
+    period = body.period.value
     limit = body.limit
     period_ms = _PERIOD_SECONDS[period] * 1000
     symbol = _symbol_of(body)
@@ -646,12 +594,15 @@ async def quotes(instruments: str, request: Request):
     except Exception:  # noqa: BLE001 — 偏移取不到时按 0 兜底，不阻断连接建立
         offset = 0
     for (symbol, _, aggregation), instrument_id_value in resolved:
-        body = BarRequest(
+        body = pm.BarsRequest(
             sourceId=SOURCE_ID,
-            instrument=InstrumentReference(id=instrument_id_value, symbol=symbol),
+            instrument=pm.InstrumentReference(
+                id=instrument_id_value, providerRef={"symbol": symbol}
+            ),
             period="D",
-            limit=QUOTE_SEED_BARS,
+            adjustment="none",
             aggregation=aggregation,
+            limit=QUOTE_SEED_BARS,
         )
         try:
             seeded = await _load_by_aggregation(gateway, body, aggregation, offset)

@@ -7,15 +7,17 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from .aggregator import Aggregator
 from .clock import ServerClock
 from .config import Settings, load_settings
 from .gateway import Mt5Gateway
 from .hub import StreamHub
-from .routes import router
+from .routes import _error, router
 from .ticks import TickAggregator
 
 logger = logging.getLogger("mt5.app")
@@ -83,6 +85,12 @@ def create_app(
     app.state.aggregator = aggregator
     app.state.tick_aggregator = tick_aggregator
     app.include_router(router)
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+        """协议请求模型校验失败统一映射为 INVALID_REQUEST 错误信封。"""
+        return _error("INVALID_REQUEST", str(exc.errors()), 400)
+
     return app
 
 
