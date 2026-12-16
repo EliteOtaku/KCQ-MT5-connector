@@ -6,6 +6,8 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
+from . import protocol_models as pm
+
 
 @dataclass(frozen=True, slots=True)
 class Bar:
@@ -76,46 +78,66 @@ class TicksFrame:
 Frame = SnapshotFrame | FormingFrame | ClosedFrame | StatusFrame | TicksFrame
 
 
+def _dump(model) -> dict[str, object]:
+    """按生成契约序列化帧，保持可选字段只在赋值时出现。"""
+    return model.model_dump(mode="json", by_alias=True, exclude_unset=True)
+
+
 def frame_payload(frame: Frame, seq: int) -> dict[str, object]:
-    """把帧序列化为 V1.1 载荷：统一信封 seq/ts，增量帧带 state，身份一律 instrumentId。"""
+    """将帧序列化为 Schema 定义的 SSE 载荷。"""
     ts = int(time.time() * 1000)
     match frame:
         case SnapshotFrame(instrument_id, bars):
-            return {
-                "type": "snapshot",
-                "seq": seq,
-                "ts": ts,
-                "instrumentId": instrument_id,
-                "bars": [bar_to_dict(bar) for bar in bars],
-            }
+            return _dump(
+                pm.SnapshotFrame.model_validate(
+                    {
+                        "type": "snapshot",
+                        "seq": seq,
+                        "ts": ts,
+                        "instrumentId": instrument_id,
+                        "bars": [bar_to_dict(bar) for bar in bars],
+                    }
+                )
+            )
         case FormingFrame(instrument_id, bar):
-            return {
-                "type": "bar",
-                "seq": seq,
-                "ts": ts,
-                "instrumentId": instrument_id,
-                "state": "forming",
-                "bar": bar_to_dict(bar),
-            }
+            return _dump(
+                pm.BarFrame.model_validate(
+                    {
+                        "type": "bar",
+                        "seq": seq,
+                        "ts": ts,
+                        "instrumentId": instrument_id,
+                        "state": "forming",
+                        "bar": bar_to_dict(bar),
+                    }
+                )
+            )
         case ClosedFrame(instrument_id, bar):
-            return {
-                "type": "bar",
-                "seq": seq,
-                "ts": ts,
-                "instrumentId": instrument_id,
-                "state": "closed",
-                "bar": bar_to_dict(bar),
-            }
+            return _dump(
+                pm.BarFrame.model_validate(
+                    {
+                        "type": "bar",
+                        "seq": seq,
+                        "ts": ts,
+                        "instrumentId": instrument_id,
+                        "state": "closed",
+                        "bar": bar_to_dict(bar),
+                    }
+                )
+            )
         case StatusFrame(instrument_id, status, detail):
-            return {
+            payload: dict[str, object] = {
                 "type": "status",
                 "seq": seq,
                 "ts": ts,
                 "instrumentId": instrument_id,
                 "status": status,
-                "detail": detail,
             }
+            if detail:
+                payload["detail"] = detail
+            return _dump(pm.StatusFrame.model_validate(payload))
         case TicksFrame(symbol, ticks):
+            # tick 流是 MT5 provider 私有扩展，不属于公共核心协议。
             return {
                 "type": "ticks",
                 "seq": seq,
@@ -127,40 +149,46 @@ def frame_payload(frame: Frame, seq: int) -> dict[str, object]:
 
 
 def hello_payload(instruments: tuple[str, ...], snapshot_size: int) -> dict[str, object]:
-    """连接级 hello：回显订阅身份与快照条数，客户端据此确认服务端理解一致。
-
-    seq 固定为 0 且其后数据帧从 1 递增：KCQ 客户端的序号校验只接受非负整数，
-    负序号会被整帧判为协议错误并触发重连风暴。
-    """
-    return {
-        "type": "hello",
-        "seq": 0,
-        "ts": int(time.time() * 1000),
-        "instruments": list(instruments),
-        "snapshotSize": snapshot_size,
-    }
+    """构造协议定义的 hello 握手帧。"""
+    return _dump(
+        pm.HelloFrame.model_validate(
+            {
+                "type": "hello",
+                "seq": 0,
+                "ts": int(time.time() * 1000),
+                "instruments": list(instruments),
+                "snapshotSize": snapshot_size,
+            }
+        )
+    )
 
 
 def ping_payload(seq: int) -> dict[str, object]:
-    """连接级心跳：数据帧而非注释，浏览器 JS 才能观察存活。"""
-    return {"type": "ping", "seq": seq, "ts": int(time.time() * 1000)}
+    """构造协议定义的 ping 心跳帧。"""
+    return _dump(
+        pm.PingFrame.model_validate({"type": "ping", "seq": seq, "ts": int(time.time() * 1000)})
+    )
 
 
 def quote_payload(
     instrument_id: str, last: float, prev_close: float, timestamp: int, seq: int
 ) -> dict[str, object]:
-    """报价载荷：只给最新价与昨收，涨跌幅由消费端派生；结构与其他品种帧一致。"""
-    return {
-        "type": "quote",
-        "seq": seq,
-        "ts": int(time.time() * 1000),
-        "instrumentId": instrument_id,
-        "quote": {"last": last, "prevClose": prev_close, "timestamp": timestamp},
-    }
+    """构造协议定义的报价帧。"""
+    return _dump(
+        pm.QuoteFrame.model_validate(
+            {
+                "type": "quote",
+                "seq": seq,
+                "ts": int(time.time() * 1000),
+                "instrumentId": instrument_id,
+                "quote": {"last": last, "prevClose": prev_close, "timestamp": timestamp},
+            }
+        )
+    )
 
 
 def bar_to_dict(bar: Bar) -> dict[str, float | int]:
-    """Bar 转 V1 KLineItem 字典（时间戳为 UTC 毫秒）。"""
+    """Bar 转协议 StreamBar 字典（时间为 UTC 毫秒）。"""
     return {
         "timestamp": bar.time_ms,
         "open": bar.open,
@@ -173,7 +201,7 @@ def bar_to_dict(bar: Bar) -> dict[str, float | int]:
 
 
 def tick_to_dict(tick: Tick) -> dict[str, float | int]:
-    """Tick 转逐笔字典（timestamp 为真 UTC 毫秒）。"""
+    """Tick 转私有 tick 流字典（timestamp 为毫秒 UTC 时间戳）。"""
     return {
         "timestamp": tick.time_ms,
         "bid": tick.bid,

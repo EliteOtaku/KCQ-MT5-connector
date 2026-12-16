@@ -9,7 +9,7 @@ import logging
 import time
 
 from . import align
-from .bar_aggregation import ALIGNED_BAR_AGGREGATION, EUROPE_TRADITIONAL_BAR_AGGREGATION
+from .bar_aggregation import NY_CLOSE_BAR_AGGREGATION, UTC_BAR_AGGREGATION
 from .clock import ServerClock
 from .config import Settings
 from .frames import Bar, ClosedFrame, FormingFrame, Frame, SnapshotFrame, StatusFrame
@@ -143,12 +143,12 @@ class Aggregator:
         """单流轮询主循环：首采样出快照，之后报价探针驱动 + 静默退避。"""
         symbol, period, bar_aggregation = key
         detector = ChangeDetector(instrument_id(symbol))
-        align_enabled = bar_aggregation == ALIGNED_BAR_AGGREGATION
+        align_enabled = bar_aggregation == UTC_BAR_AGGREGATION
         # europe-traditional：非加密品种的 4h 与日线走 H1 重采样 + NY-close 日界
         # （对齐主流经纪商收线与交易日）；加密 24/7 是完整交易日，不做修正。
         crypto = guess_instrument_type(symbol) == "crypto"
         ny_close = (
-            bar_aggregation == EUROPE_TRADITIONAL_BAR_AGGREGATION
+            bar_aggregation == NY_CLOSE_BAR_AGGREGATION
             and not crypto
             and period in ("240", "D")
         )
