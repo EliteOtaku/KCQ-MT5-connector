@@ -10,6 +10,7 @@ import time
 
 from . import align
 from .bar_aggregation import NY_CLOSE_BAR_AGGREGATION, UTC_BAR_AGGREGATION
+from .periods import PERIOD_SECONDS
 from .clock import ServerClock
 from .config import Settings
 from .frames import Bar, ClosedFrame, FormingFrame, Frame, SnapshotFrame, StatusFrame
@@ -22,13 +23,6 @@ logger = logging.getLogger("mt5.aggregator")
 # 各周期重采样取源根数（覆盖快照尾部 2 根目标桶 + 边界余量）
 _H1_FETCH_COUNTS = {"240": 10, "D": 54}
 _D1_FETCH_COUNTS = {"W": 14, "M": 62}
-
-# 周期秒数（状态判定/退避参考）
-_PERIOD_SECONDS = {
-    "1": 60, "5": 300, "15": 900, "30": 1800,
-    "60": 3600, "240": 14400, "D": 86400, "W": 604800, "M": 2592000,
-}
-
 
 class ChangeDetector:
     """尾部序列变化检测：输入升序尾部（≤ 数根，末位为 forming），输出帧序列。"""
@@ -233,7 +227,7 @@ class Aggregator:
         """按最后报价 tick 年龄判定行情开闭；无报价 tick 无法判定。"""
         if quote_tick is None:
             return None
-        period_seconds = _PERIOD_SECONDS.get(period, 3600)
+        period_seconds = PERIOD_SECONDS[period]
         max_age = max(period_seconds * 2, 900)
         return (time.time() - quote_tick.time_seconds) <= max_age
 
