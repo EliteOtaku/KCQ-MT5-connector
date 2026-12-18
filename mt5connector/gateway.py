@@ -12,25 +12,13 @@ from pathlib import Path
 
 from .config import Settings
 from .frames import Bar, Tick
+from .periods import MT5_TIMEFRAMES
 
 # Exness 平台已知安装路径（未显式指定终端时按序探测）
 EXNESS_TERMINAL_PATHS = (
     r"C:\Program Files\MetaTrader 5 EXNESS\terminal64.exe",
     r"C:\Program Files (x86)\MetaTrader 5 EXNESS\terminal64.exe",
 )
-
-# 协议周期 → MetaTrader5 常量名（native 档位）
-TF_CONSTANTS = {
-    "1": "TIMEFRAME_M1",
-    "5": "TIMEFRAME_M5",
-    "15": "TIMEFRAME_M15",
-    "30": "TIMEFRAME_M30",
-    "60": "TIMEFRAME_H1",
-    "240": "TIMEFRAME_H4",
-    "D": "TIMEFRAME_D1",
-    "W": "TIMEFRAME_W1",
-    "M": "TIMEFRAME_MN1",
-}
 
 SYMBOL_CACHE_TTL_SECONDS = 60.0
 REINITIALIZE_MIN_INTERVAL_SECONDS = 10.0
@@ -238,7 +226,7 @@ class Mt5Gateway:
 
     async def copy_rates_from_pos(self, symbol: str, period: str, count: int) -> list[Bar]:
         """按位置拉取最新 count 根 K 线（位置 0 = forming bar）；返回服务器时间 Bar。"""
-        tf_name = TF_CONSTANTS.get(period)
+        tf_name = MT5_TIMEFRAMES.get(period)
         if tf_name is None:
             raise ValueError(f"不支持的周期: {period!r}")
         mt5 = self._mt5
@@ -255,7 +243,7 @@ class Mt5Gateway:
         self, symbol: str, period: str, from_server_ms: int, to_server_ms: int
     ) -> list[Bar]:
         """按服务器时间区间拉取 K 线（闭区间，bar open 落在区间内）；返回服务器时间 Bar。"""
-        tf_name = TF_CONSTANTS.get(period)
+        tf_name = MT5_TIMEFRAMES.get(period)
         if tf_name is None:
             raise ValueError(f"不支持的周期: {period!r}")
         mt5 = self._mt5

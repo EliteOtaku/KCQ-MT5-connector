@@ -10,6 +10,14 @@ import time
 
 from . import align
 from .bar_aggregation import NY_CLOSE_BAR_AGGREGATION, UTC_BAR_AGGREGATION
+from .periods import (
+    PERIOD_SECONDS,
+    RESAMPLE_D1_TARGETS,
+    RESAMPLE_FETCH_COUNTS,
+    RESAMPLE_H1_TARGETS,
+    RESAMPLE_NY_CLOSE_TARGETS,
+    RESAMPLE_SOURCES,
+)
 from .clock import ServerClock
 from .config import Settings
 from .frames import Bar, ClosedFrame, FormingFrame, Frame, SnapshotFrame, StatusFrame
@@ -18,16 +26,6 @@ from .hub import StreamHub, StreamKey
 from .symbols import guess_instrument_type, instrument_id
 
 logger = logging.getLogger("mt5.aggregator")
-
-# 各周期重采样取源根数（覆盖快照尾部 2 根目标桶 + 边界余量）
-_H1_FETCH_COUNTS = {"240": 10, "D": 54}
-_D1_FETCH_COUNTS = {"W": 14, "M": 62}
-
-# 周期秒数（状态判定/退避参考）
-_PERIOD_SECONDS = {
-    "1": 60, "5": 300, "15": 900, "30": 1800,
-    "60": 3600, "240": 14400, "D": 86400, "W": 604800, "M": 2592000,
-}
 
 
 class ChangeDetector:
@@ -79,9 +77,9 @@ def _aligned_plan(period: str, align_enabled: bool) -> str:
     """解析周期取数方案：native / h1 / d1（对齐开启时 4h 以上走重采样）。"""
     if not align_enabled:
         return "native"
-    if period in align.RESAMPLE_H1_TARGETS:
+    if period in RESAMPLE_H1_TARGETS:
         return "h1"
-    if period in align.RESAMPLE_D1_TARGETS:
+    if period in RESAMPLE_D1_TARGETS:
         return "d1"
     return "native"
 
@@ -150,7 +148,7 @@ class Aggregator:
         ny_close = (
             bar_aggregation == NY_CLOSE_BAR_AGGREGATION
             and not crypto
-            and period in ("240", "D")
+            and period in RESAMPLE_NY_CLOSE_TARGETS
         )
         plan = "h1" if ny_close else _aligned_plan(period, align_enabled)
         anchor = "ny_close" if ny_close else "utc"
@@ -233,20 +231,18 @@ class Aggregator:
         """按最后报价 tick 年龄判定行情开闭；无报价 tick 无法判定。"""
         if quote_tick is None:
             return None
-        period_seconds = _PERIOD_SECONDS.get(period, 3600)
+        period_seconds = PERIOD_SECONDS[period]
         max_age = max(period_seconds * 2, 900)
         return (time.time() - quote_tick.time_seconds) <= max_age
 
     async def _fetch_tail(self, symbol: str, period: str, plan: str, anchor: str = "utc") -> list[Bar]:
         """按方案拉取尾部序列并统一为真 UTC Bar（升序）。anchor 传入 align.resample。"""
         offset = await self._clock.ensure_fresh()
-        if plan == "h1":
-            count = _H1_FETCH_COUNTS[period]
-            raw = await self._gateway.copy_rates_from_pos(symbol, "60", count)
-            aligned = align.resample(raw, period, offset, anchor=anchor)
-        elif plan == "d1":
-            count = _D1_FETCH_COUNTS[period]
-            raw = await self._gateway.copy_rates_from_pos(symbol, "D", count)
+        if plan in ("h1", "d1"):
+            count = RESAMPLE_FETCH_COUNTS[period]
+            raw = await self._gateway.copy_rates_from_pos(
+                symbol, RESAMPLE_SOURCES[period], count
+            )
             aligned = align.resample(raw, period, offset, anchor=anchor)
         else:
             raw = await self._gateway.copy_rates_from_pos(symbol, period, self._settings.snapshot_bars)

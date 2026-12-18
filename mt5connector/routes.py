@@ -36,11 +36,18 @@ from .market_models import (
     build_market_models,
     resolve_aggregation,
 )
+from .periods import (
+    PERIOD_SECONDS,
+    RESAMPLE_D1_TARGETS,
+    RESAMPLE_H1_TARGETS,
+    RESAMPLE_NY_CLOSE_TARGETS,
+    RESAMPLE_SOURCES,
+    SUPPORTED_PERIODS,
+)
 from .protocol import (
     MAX_BAR_LIMIT,
     PROTOCOL_VERSION,
     SUPPORTED_ADJUSTMENTS,
-    SUPPORTED_PERIODS,
 )
 from .quotes import QuoteProjection
 from .symbols import (
@@ -61,11 +68,6 @@ RANGE_MARGIN_MS = 48 * 3600 * 1000
 # olderData 探路跨度（毫秒，按顺序尝试）：72 小时跨过周末休市（约 49 小时），
 # 仍为空再探 14 天跨过节假日连休；两段都为空才判终端历史到这里为止。
 _OLDER_PROBE_SPANS_MS = (72 * 3600 * 1000, 14 * 24 * 3600 * 1000)
-
-_PERIOD_SECONDS = {
-    "1": 60, "5": 300, "15": 900, "30": 1800,
-    "60": 3600, "240": 14400, "D": 86400, "W": 604800, "M": 2592000,
-}
 
 logger = logging.getLogger("mt5.routes")
 router = APIRouter(prefix="/api/v2/market-data")
@@ -245,10 +247,10 @@ async def trading_calendar(body: pm.TradingCalendarRequest, request: Request):
     """计算未来交易日历槽位。"""
     if body.sourceId != SOURCE_ID:
         return _error("INVALID_REQUEST", f"unknown sourceId: {body.sourceId}", 400)
-    period = body.period.value
+    period = body.period.root
     if period not in SUPPORTED_PERIODS:
         return _error("INVALID_REQUEST", f"unsupported period: {period}", 400)
-    step_ms = _PERIOD_SECONDS[period] * 1000
+    step_ms = PERIOD_SECONDS[period] * 1000
     try:
         symbol = _symbol_from_reference(body.instrument)
     except ValueError as exc:
@@ -277,7 +279,7 @@ async def fetch_bars(body: pm.BarsRequest, request: Request):
     clock: ServerClock = state.clock
     if body.sourceId != SOURCE_ID:
         return _error("INVALID_REQUEST", f"unknown sourceId: {body.sourceId}", 400)
-    period = body.period.value
+    period = body.period.root
     adjustment = body.adjustment.value
     aggregation = body.aggregation.value
     if period not in SUPPORTED_PERIODS:
@@ -341,7 +343,7 @@ async def _resolve_older_status(
     if body.beforeTimestamp is None or not bars:
         return "exhausted"
 
-    period_ms = _PERIOD_SECONDS[body.period.value] * 1000
+    period_ms = PERIOD_SECONDS[body.period.root] * 1000
     # 取数窗口左端（服务器时间轴，与 _load_series 一致）：窗口内不满页既可能是休市
     # 缺口也可能是历史到底，只有窗口之外还有 bar 才说明终端仍有更早数据。
     window_start_server_ms = (
@@ -351,13 +353,13 @@ async def _resolve_older_status(
         try:
             probe = await gateway.copy_rates_range(
                 _symbol_of(body),
-                body.period.value,
+                body.period.root,
                 window_start_server_ms - span_ms,
                 window_start_server_ms - 1,
             )
         except Exception as exc:  # noqa: BLE001 — 探测失败保守判见底，不影响本页数据返回
             logger.warning(
-                "olderData probe failed for %s %s: %s", _symbol_of(body), body.period.value, exc
+                "olderData probe failed for %s %s: %s", _symbol_of(body), body.period.root, exc
             )
             return "exhausted"
         if probe:
@@ -389,7 +391,7 @@ async def _load_by_aggregation(
     utc：高周期按 UTC 自然边界重采样。
     original：原生周期，仅做伪 UTC → 真 UTC 校正。
     """
-    if aggregation == NY_CLOSE_BAR_AGGREGATION and body.period.value in ("240", "D"):
+    if aggregation == NY_CLOSE_BAR_AGGREGATION and body.period.root in RESAMPLE_NY_CLOSE_TARGETS:
         return await _load_series(gateway, body, "ny_close", offset)
     mode = "utc" if aggregation == UTC_BAR_AGGREGATION else "none"
     return await _load_series(gateway, body, mode, offset)
@@ -406,17 +408,17 @@ async def _load_series(
     resample_mode："none"（原生周期透传）/"utc"（UTC 自然边界）/
     "ny_close"（纽约 17:00 日界自 H1 聚合）。
     """
-    period = body.period.value
+    period = body.period.root
     limit = body.limit
-    period_ms = _PERIOD_SECONDS[period] * 1000
+    period_ms = PERIOD_SECONDS[period] * 1000
     symbol = _symbol_of(body)
 
     needs_resample = resample_mode != "none" and (
-        period in align.RESAMPLE_H1_TARGETS or period in align.RESAMPLE_D1_TARGETS
+        period in RESAMPLE_H1_TARGETS or period in RESAMPLE_D1_TARGETS
     )
     if needs_resample:
-        source_period = "60" if period in align.RESAMPLE_H1_TARGETS else "D"
-        source_ms = _PERIOD_SECONDS[source_period] * 1000
+        source_period = RESAMPLE_SOURCES[period]
+        source_ms = PERIOD_SECONDS[source_period] * 1000
         if body.beforeTimestamp is not None:
             span_ms = limit * period_ms + RANGE_MARGIN_MS
             raw = await gateway.copy_rates_range(
