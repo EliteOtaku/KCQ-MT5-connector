@@ -10,7 +10,14 @@ import time
 
 from . import align
 from .bar_aggregation import NY_CLOSE_BAR_AGGREGATION, UTC_BAR_AGGREGATION
-from .periods import PERIOD_SECONDS
+from .periods import (
+    PERIOD_SECONDS,
+    RESAMPLE_D1_TARGETS,
+    RESAMPLE_FETCH_COUNTS,
+    RESAMPLE_H1_TARGETS,
+    RESAMPLE_NY_CLOSE_TARGETS,
+    RESAMPLE_SOURCES,
+)
 from .clock import ServerClock
 from .config import Settings
 from .frames import Bar, ClosedFrame, FormingFrame, Frame, SnapshotFrame, StatusFrame
@@ -20,9 +27,6 @@ from .symbols import guess_instrument_type, instrument_id
 
 logger = logging.getLogger("mt5.aggregator")
 
-# 各周期重采样取源根数（覆盖快照尾部 2 根目标桶 + 边界余量）
-_H1_FETCH_COUNTS = {"240": 10, "D": 54}
-_D1_FETCH_COUNTS = {"W": 14, "M": 62}
 
 class ChangeDetector:
     """尾部序列变化检测：输入升序尾部（≤ 数根，末位为 forming），输出帧序列。"""
@@ -73,9 +77,9 @@ def _aligned_plan(period: str, align_enabled: bool) -> str:
     """解析周期取数方案：native / h1 / d1（对齐开启时 4h 以上走重采样）。"""
     if not align_enabled:
         return "native"
-    if period in align.RESAMPLE_H1_TARGETS:
+    if period in RESAMPLE_H1_TARGETS:
         return "h1"
-    if period in align.RESAMPLE_D1_TARGETS:
+    if period in RESAMPLE_D1_TARGETS:
         return "d1"
     return "native"
 
@@ -144,7 +148,7 @@ class Aggregator:
         ny_close = (
             bar_aggregation == NY_CLOSE_BAR_AGGREGATION
             and not crypto
-            and period in ("240", "D")
+            and period in RESAMPLE_NY_CLOSE_TARGETS
         )
         plan = "h1" if ny_close else _aligned_plan(period, align_enabled)
         anchor = "ny_close" if ny_close else "utc"
@@ -234,13 +238,11 @@ class Aggregator:
     async def _fetch_tail(self, symbol: str, period: str, plan: str, anchor: str = "utc") -> list[Bar]:
         """按方案拉取尾部序列并统一为真 UTC Bar（升序）。anchor 传入 align.resample。"""
         offset = await self._clock.ensure_fresh()
-        if plan == "h1":
-            count = _H1_FETCH_COUNTS[period]
-            raw = await self._gateway.copy_rates_from_pos(symbol, "60", count)
-            aligned = align.resample(raw, period, offset, anchor=anchor)
-        elif plan == "d1":
-            count = _D1_FETCH_COUNTS[period]
-            raw = await self._gateway.copy_rates_from_pos(symbol, "D", count)
+        if plan in ("h1", "d1"):
+            count = RESAMPLE_FETCH_COUNTS[period]
+            raw = await self._gateway.copy_rates_from_pos(
+                symbol, RESAMPLE_SOURCES[period], count
+            )
             aligned = align.resample(raw, period, offset, anchor=anchor)
         else:
             raw = await self._gateway.copy_rates_from_pos(symbol, period, self._settings.snapshot_bars)

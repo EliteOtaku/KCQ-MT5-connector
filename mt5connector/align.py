@@ -18,15 +18,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from .frames import Bar
-
-# 支持对齐重采样的目标周期：4h/日线取自 H1，周/月取自 D1
-RESAMPLE_H1_TARGETS = frozenset({"240", "D"})
-RESAMPLE_D1_TARGETS = frozenset({"W", "M"})
-
-# NY-close 锚支持的目标周期：4h 与日线（日界 = 纽约 17:00，跟随美国夏令时）。
-# 外汇/金属/指数在纽约 17:00 收盘，周开盘正好落在这个日界之后，周日短棒因此天然并入
-# 当天完整的交易日；加密 24/7 仍按 UTC 日界，由调用方按品种类型分派。
-RESAMPLE_NY_CLOSE_TARGETS = frozenset({"240", "D"})
+from .periods import RESAMPLE_NY_CLOSE_TARGETS
 
 # 周日短桩判据：周日日线成交量不超过前一日的这个比例，才视为周开盘的两小时残棒。
 # 加密品种周日照常交易，成交量与平日同量级，因此整根保留。

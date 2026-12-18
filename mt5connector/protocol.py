@@ -1,9 +1,8 @@
-# v2 协议常量：版本、周期、复权与单页上限的单一事实来源。
+# v2 协议常量：版本、复权与单页上限的单一事实来源。
 
 from __future__ import annotations
 
 PROTOCOL_VERSION = "2"
-
 
 SUPPORTED_ADJUSTMENTS = ("none",)
 

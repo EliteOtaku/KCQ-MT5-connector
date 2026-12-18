@@ -36,13 +36,20 @@ from .market_models import (
     build_market_models,
     resolve_aggregation,
 )
+from .periods import (
+    PERIOD_SECONDS,
+    RESAMPLE_D1_TARGETS,
+    RESAMPLE_H1_TARGETS,
+    RESAMPLE_NY_CLOSE_TARGETS,
+    RESAMPLE_SOURCES,
+    SUPPORTED_PERIODS,
+)
 from .protocol import (
     MAX_BAR_LIMIT,
     PROTOCOL_VERSION,
     SUPPORTED_ADJUSTMENTS,
 )
 from .quotes import QuoteProjection
-from .periods import PERIOD_SECONDS, SUPPORTED_PERIODS
 from .symbols import (
     INSTRUMENT_TYPES,
     SOURCE_ID,
@@ -384,7 +391,7 @@ async def _load_by_aggregation(
     utc：高周期按 UTC 自然边界重采样。
     original：原生周期，仅做伪 UTC → 真 UTC 校正。
     """
-    if aggregation == NY_CLOSE_BAR_AGGREGATION and body.period.root in ("240", "D"):
+    if aggregation == NY_CLOSE_BAR_AGGREGATION and body.period.root in RESAMPLE_NY_CLOSE_TARGETS:
         return await _load_series(gateway, body, "ny_close", offset)
     mode = "utc" if aggregation == UTC_BAR_AGGREGATION else "none"
     return await _load_series(gateway, body, mode, offset)
@@ -407,10 +414,10 @@ async def _load_series(
     symbol = _symbol_of(body)
 
     needs_resample = resample_mode != "none" and (
-        period in align.RESAMPLE_H1_TARGETS or period in align.RESAMPLE_D1_TARGETS
+        period in RESAMPLE_H1_TARGETS or period in RESAMPLE_D1_TARGETS
     )
     if needs_resample:
-        source_period = "60" if period in align.RESAMPLE_H1_TARGETS else "D"
+        source_period = RESAMPLE_SOURCES[period]
         source_ms = PERIOD_SECONDS[source_period] * 1000
         if body.beforeTimestamp is not None:
             span_ms = limit * period_ms + RANGE_MARGIN_MS
