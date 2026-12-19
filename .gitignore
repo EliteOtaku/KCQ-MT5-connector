@@ -4,9 +4,6 @@ __pycache__/
 .venv/
 .pytest_cache/
 
-# uv
-uv.lock
-
 # 构建产物（pip install 直接从 Git 源码构建，不需入库）
 dist/
 build/
