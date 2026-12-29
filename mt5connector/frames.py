@@ -6,7 +6,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
-from . import protocol_models as pm
+from kcq_protocol import protocol_models as pm
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,7 +188,7 @@ def quote_payload(
 
 
 def bar_to_dict(bar: Bar) -> dict[str, float | int]:
-    """Bar 转协议 StreamBar 字典（时间为 UTC 毫秒）。"""
+    """Bar 转协议 Bar 字典（时间为 UTC 毫秒）。"""
     return {
         "timestamp": bar.time_ms,
         "open": bar.open,

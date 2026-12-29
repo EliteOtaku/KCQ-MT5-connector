@@ -16,7 +16,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import align
-from . import protocol_models as pm
+from kcq_protocol import protocol_models as pm
 from .aggregator import Aggregator
 from .bar_aggregation import (
     BAR_AGGREGATIONS,
@@ -165,17 +165,18 @@ async def probe(request: Request) -> dict:
     }
     capabilities = {
         "instrumentTypes": list(INSTRUMENT_TYPES),
-        "bars": {
-            "periods": list(SUPPORTED_PERIODS),
-            "adjustments": list(SUPPORTED_ADJUSTMENTS),
-            "maxBarsPerRequest": MAX_BAR_LIMIT,
-        },
         "aggregations": [
             aggregation for aggregation in BAR_AGGREGATIONS
             if aggregation in supported_aggregations
         ],
-        "liveBars": True,
-        "timeShare": False,
+        "capabilities": {
+            "bars": {
+                "periods": list(SUPPORTED_PERIODS),
+                "adjustments": list(SUPPORTED_ADJUSTMENTS),
+                "maxBarsPerRequest": MAX_BAR_LIMIT,
+            },
+            "tradingCalendar": True,
+        },
     }
     payload = {
         "protocolVersion": PROTOCOL_VERSION,
@@ -223,7 +224,6 @@ def _descriptor(meta) -> dict:
         "capabilities": {
             "bars": {"periods": list(SUPPORTED_PERIODS), "adjustments": list(SUPPORTED_ADJUSTMENTS)},
             "tradingCalendar": True,
-            "timeShare": False,
         },
     }
     if meta.currency:
@@ -252,7 +252,7 @@ async def trading_calendar(body: pm.TradingCalendarRequest, request: Request):
         return _error("INVALID_REQUEST", f"unsupported period: {period}", 400)
     step_ms = PERIOD_SECONDS[period] * 1000
     try:
-        symbol = _symbol_from_reference(body.instrument)
+        symbol = _symbol_of(body)
     except ValueError as exc:
         return _error("INVALID_REQUEST", str(exc), 400)
     crypto = market_model_id_for(symbol) == MARKET_MODEL_CRYPTO
@@ -313,21 +313,17 @@ async def fetch_bars(body: pm.BarsRequest, request: Request):
     return _ok(pm.BarsData.model_validate({"items": items, "olderData": older}))
 
 
-def _symbol_from_reference(instrument: pm.InstrumentReference) -> str:
-    """从协议引用取终端品种名：providerRef.symbol 优先，其次规范 ID。"""
-    ref = instrument.providerRef.root
-    value = ref.get("symbol")
-    if isinstance(value, str) and value:
-        return value
-    symbol = symbol_from_instrument_id(instrument.id)
+def _symbol_from_instrument_id(instrument_id: str) -> str:
+    """从协议稳定 instrumentId 取终端品种名。"""
+    symbol = symbol_from_instrument_id(instrument_id)
     if symbol is not None:
         return symbol
-    raise ValueError(f"cannot resolve MT5 symbol from {instrument.id}")
+    raise ValueError(f"cannot resolve MT5 symbol from {instrument_id}")
 
 
-def _symbol_of(body: pm.BarsRequest) -> str:
+def _symbol_of(body: pm.BarsRequest | pm.TradingCalendarRequest) -> str:
     """取请求引用的终端品种名。"""
-    return _symbol_from_reference(body.instrument)
+    return _symbol_from_instrument_id(body.instrumentId)
 
 
 async def _resolve_older_status(
@@ -598,9 +594,7 @@ async def quotes(instruments: str, request: Request):
     for (symbol, _, aggregation), instrument_id_value in resolved:
         body = pm.BarsRequest(
             sourceId=SOURCE_ID,
-            instrument=pm.InstrumentReference(
-                id=instrument_id_value, providerRef={"symbol": symbol}
-            ),
+            instrumentId=instrument_id_value,
             period="D",
             adjustment="none",
             aggregation=aggregation,

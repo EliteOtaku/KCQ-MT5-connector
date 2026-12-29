@@ -19,15 +19,7 @@ jobs:
           repository: 363045841/KLineChartQuant
           ref: main
           path: kmap-protocol
-      - uses: pnpm/action-setup@v6
-        with:
-          version: 12
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 26.13.0
       - uses: astral-sh/setup-uv@v10.4.2
-      - run: pnpm install --frozen-lockfile
-        working-directory: kmap-protocol
-      - run: node scripts/generate-protocol.mjs --check
-        env:
-          KMAP_PROTOCOL_GENERATOR: ${{ github.workspace }}/kmap-protocol/protocol/generate.mjs
+      - run: uv sync
+      - run: uv pip install --python .venv/bin/python -e ./kmap-protocol/protocol/generated/python
+      - run: .venv/bin/python -m pytest -q

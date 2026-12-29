@@ -55,8 +55,8 @@ def test_probe_reports_online_with_alignment(client: TestClient):
     assert "alignment" not in body["data"]
     assert "latencyMs" not in body["data"]
     assert [model["id"] for model in body["data"]["marketModels"]] == ["MT5-FX", "MT5-CRYPTO"]
-    assert body["data"]["capabilities"]["bars"]["periods"][0] == "1"
-    assert body["data"]["capabilities"]["liveBars"] is True
+    assert body["data"]["capabilities"]["capabilities"]["bars"]["periods"][0] == "1"
+    assert body["data"]["capabilities"]["capabilities"]["tradingCalendar"] is True
     assert "requestId" in body
 
 
@@ -111,7 +111,7 @@ def test_bars_native_period_applies_measured_offset(fake_gateway: FakeGateway):
             "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
-                "instrument": {"id": "mt5:EURUSD", "providerRef": {"symbol": "EURUSD"}},
+                "instrumentId": "mt5:EURUSD",
                 "period": "60",
                 "adjustment": "none",
                 "aggregation": "original",
@@ -136,7 +136,7 @@ def test_bars_daily_aligned_resamples_on_utc_boundary(fake_gateway: FakeGateway)
             "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
-                "instrument": {"id": "mt5:XAUUSD", "providerRef": {"symbol": "XAUUSD"}},
+                "instrumentId": "mt5:XAUUSD",
                 "period": "D",
                 "adjustment": "none",
                 "aggregation": "utc",
@@ -165,7 +165,7 @@ def test_bars_europe_traditional_daily_uses_ny_close_day(client, fake_gateway: F
         "/api/v2/market-data/bars",
         json={
             "sourceId": "mt5",
-            "instrument": {"id": "mt5:XAUUSD", "providerRef": {"symbol": "XAUUSD"}},
+            "instrumentId": "mt5:XAUUSD",
             "period": "D",
             "adjustment": "none",
             "aggregation": "ny-close",
@@ -197,7 +197,7 @@ def test_bars_ny_close_rejects_crypto(client, fake_gateway: FakeGateway):
         "/api/v2/market-data/bars",
         json={
             "sourceId": "mt5",
-            "instrument": {"id": "mt5:BTCUSD", "providerRef": {"symbol": "BTCUSD"}},
+            "instrumentId": "mt5:BTCUSD",
             "period": "D",
             "adjustment": "none",
             "aggregation": "ny-close",
@@ -223,7 +223,7 @@ def test_bars_rejects_aligned_when_alignment_disabled(fake_gateway: FakeGateway)
             "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
-                "instrument": {"id": "mt5:XAUUSD", "providerRef": {"symbol": "XAUUSD"}},
+                "instrumentId": "mt5:XAUUSD",
                 "period": "D",
                 "adjustment": "none",
                 "aggregation": "utc",
@@ -240,7 +240,7 @@ def test_bars_rejects_aligned_when_alignment_disabled(fake_gateway: FakeGateway)
 def test_bars_rejects_unsupported_period_and_adjustment(client: TestClient):
     base = {
         "sourceId": "mt5",
-        "instrument": {"id": "mt5:XAUUSD", "providerRef": {"symbol": "XAUUSD"}},
+        "instrumentId": "mt5:XAUUSD",
         "adjustment": "none",
         "aggregation": "original",
         "limit": 10,
@@ -267,7 +267,7 @@ def test_bars_before_timestamp_pagination(fake_gateway: FakeGateway):
             "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
-                "instrument": {"id": "mt5:EURUSD", "providerRef": {"symbol": "EURUSD"}},
+                "instrumentId": "mt5:EURUSD",
                 "period": "60",
                 "adjustment": "none",
                 "aggregation": "original",
@@ -407,7 +407,7 @@ def test_bars_weekend_gaps_do_not_trigger_exhausted(fake_gateway: FakeGateway):
             "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
-                "instrument": {"id": "mt5:EURUSD", "providerRef": {"symbol": "EURUSD"}},
+                "instrumentId": "mt5:EURUSD",
                 "period": "60",
                 "adjustment": "none",
                 "aggregation": "original",
@@ -446,7 +446,7 @@ def test_bars_low_period_window_probe(fake_gateway: FakeGateway):
             "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
-                "instrument": {"id": "mt5:EURUSD", "providerRef": {"symbol": "EURUSD"}},
+                "instrumentId": "mt5:EURUSD",
                 "period": "1",
                 "adjustment": "none",
                 "aggregation": "original",
@@ -474,7 +474,7 @@ def test_bars_sparse_history_still_exhausted(fake_gateway: FakeGateway):
             "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
-                "instrument": {"id": "mt5:EURUSD", "providerRef": {"symbol": "EURUSD"}},
+                "instrumentId": "mt5:EURUSD",
                 "period": "60",
                 "adjustment": "none",
                 "aggregation": "original",
@@ -507,7 +507,7 @@ def test_bars_cursor_on_weekend_still_available(fake_gateway: FakeGateway):
             "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
-                "instrument": {"id": "mt5:EURUSD", "providerRef": {"symbol": "EURUSD"}},
+                "instrumentId": "mt5:EURUSD",
                 "period": "60",
                 "adjustment": "none",
                 "aggregation": "original",
@@ -539,7 +539,7 @@ def test_bars_long_closure_falls_back_to_14_day_probe(fake_gateway: FakeGateway)
             "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
-                "instrument": {"id": "mt5:EURUSD", "providerRef": {"symbol": "EURUSD"}},
+                "instrumentId": "mt5:EURUSD",
                 "period": "60",
                 "adjustment": "none",
                 "aggregation": "original",
@@ -568,7 +568,7 @@ def test_bars_both_probe_windows_empty_still_exhausted(fake_gateway: FakeGateway
             "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
-                "instrument": {"id": "mt5:EURUSD", "providerRef": {"symbol": "EURUSD"}},
+                "instrumentId": "mt5:EURUSD",
                 "period": "60",
                 "adjustment": "none",
                 "aggregation": "original",
@@ -598,7 +598,7 @@ def test_bars_explicit_aggregation_is_respected(fake_gateway: FakeGateway):
     def _request(**extra):
         payload = {
             "sourceId": "mt5",
-            "instrument": {"id": "mt5:XAUUSD", "providerRef": {"symbol": "XAUUSD"}},
+            "instrumentId": "mt5:XAUUSD",
             "period": "D",
             "adjustment": "none",
             "aggregation": "ny-close",
@@ -633,7 +633,7 @@ def test_bars_rejects_aligned_when_alignment_disabled(fake_gateway: FakeGateway)
             "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
-                "instrument": {"id": "mt5:XAUUSD", "providerRef": {"symbol": "XAUUSD"}},
+                "instrumentId": "mt5:XAUUSD",
                 "period": "D",
                 "adjustment": "none",
                 "aggregation": "utc",
@@ -650,7 +650,7 @@ def test_bars_rejects_aligned_when_alignment_disabled(fake_gateway: FakeGateway)
 def test_bars_rejects_unsupported_period_and_adjustment(client: TestClient):
     base = {
         "sourceId": "mt5",
-        "instrument": {"id": "mt5:XAUUSD", "providerRef": {"symbol": "XAUUSD"}},
+        "instrumentId": "mt5:XAUUSD",
         "adjustment": "none",
         "aggregation": "original",
         "limit": 10,
@@ -677,7 +677,7 @@ def test_bars_before_timestamp_pagination(fake_gateway: FakeGateway):
             "/api/v2/market-data/bars",
             json={
                 "sourceId": "mt5",
-                "instrument": {"id": "mt5:EURUSD", "providerRef": {"symbol": "EURUSD"}},
+                "instrumentId": "mt5:EURUSD",
                 "period": "60",
                 "adjustment": "none",
                 "aggregation": "original",
@@ -801,7 +801,7 @@ def test_bars_europe_traditional_4h_resamples_on_ny_close_boundary(client, fake_
         "/api/v2/market-data/bars",
         json={
             "sourceId": "mt5",
-            "instrument": {"id": "mt5:XAUUSD", "providerRef": {"symbol": "XAUUSD"}},
+            "instrumentId": "mt5:XAUUSD",
             "period": "240",
             "adjustment": "none",
             "aggregation": "ny-close",
@@ -830,7 +830,7 @@ def test_bars_europe_traditional_intraday_keeps_sunday_bars(client, fake_gateway
         "/api/v2/market-data/bars",
         json={
             "sourceId": "mt5",
-            "instrument": {"id": "mt5:XAUUSD", "providerRef": {"symbol": "XAUUSD"}},
+            "instrumentId": "mt5:XAUUSD",
             "period": "60",
             "adjustment": "none",
             "aggregation": "ny-close",
@@ -851,7 +851,7 @@ def test_bars_europe_traditional_intraday_keeps_sunday_bars(client, fake_gateway
 def _cal_body(symbol: str, anchor: int, count: int) -> dict:
     return {
         "sourceId": "mt5",
-        "instrument": {"id": f"mt5:{symbol}", "providerRef": {"symbol": symbol}},
+        "instrumentId": f"mt5:{symbol}",
         "period": "60",
         "adjustment": "none",
         "aggregation": "original",
@@ -927,8 +927,8 @@ def test_trading_calendar_rejects_bad_source_and_period(client: TestClient):
 def test_probe_and_descriptor_declare_trading_calendar(client: TestClient):
     """引擎三重 capability 门（source/instrument/provider）需要两端都声明。"""
     probe = client.get("/api/v2/market-data/sources/mt5/probe").json()["data"]
-    assert probe["capabilities"]["timeShare"] is False
-    assert "tradingCalendar" not in probe["capabilities"]
+    assert "timeShare" not in probe["capabilities"]["capabilities"]
+    assert probe["capabilities"]["capabilities"]["tradingCalendar"] is True
 
     search = client.post(
         "/api/v2/market-data/instruments/search",

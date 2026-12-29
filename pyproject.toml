@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
 dependencies = [
+    "kcq-market-data-protocol @ git+https://github.com/363045841/KLineChartQuant.git@main#subdirectory=protocol/generated/python",
     "fastapi>=0.115",
     "uvicorn>=0.30",
     "pandas>=2.2",
@@ -27,6 +28,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["mt5connector"]
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
